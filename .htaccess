@@ -1,4 +1,3 @@
-# Private application storage: Apache 2.4. Keep this protection enabled.
 <FilesMatch "(?i)(^\.|\.(?:sqlite(?:3)?|db)(?:-.*)?$|\.key$|^setup-token\.txt$|\.(?:ini|env|bak|log)$)">
     Require all denied
 </FilesMatch>

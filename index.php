@@ -1,7 +1,8 @@
 <?php
+
 declare(strict_types=1);
 
-const GV_VERSION = '1.0.85';
+const GV_VERSION = '1.0.105';
 const GV_ADDON_BATCH_SIZE = 8;
 const GV_STREAM_TIMEOUT = 30;
 const GV_STREAM_BUDGET = 65;
@@ -50,6 +51,7 @@ function gv_base(): string {
     return gv_route_base((string)($_SERVER['REQUEST_URI']??''),$admin)??'/';
 }
 function gv_url(array $q=[]): string {
+    if(($q['type']??'')==='movie'){unset($q['season'],$q['episode']);}
     $admin=($q['view']??'')==='admin';
     if($admin)unset($q['view']);
     return gv_base().($admin?'admin/':'index.php').($q?'?'.http_build_query($q,'','&',PHP_QUERY_RFC3986):'');
@@ -185,6 +187,8 @@ function gv_db(string $dbPath): PDO {
         types TEXT NOT NULL, hosts TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
         sort_order INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)');
     $db->exec('CREATE TABLE IF NOT EXISTS vod_export_index (identity TEXT PRIMARY KEY, target TEXT NOT NULL, title TEXT NOT NULL, category TEXT NOT NULL, poster TEXT NOT NULL, addon_id INTEGER NOT NULL, updated INTEGER NOT NULL)');
+    $db->exec("CREATE TABLE IF NOT EXISTS vod_sync_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, identity TEXT NOT NULL UNIQUE, addon_id INTEGER NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, ready_at INTEGER NOT NULL DEFAULT 0, detail TEXT NOT NULL DEFAULT '')");
+    $db->exec('CREATE INDEX IF NOT EXISTS vod_sync_jobs_state ON vod_sync_jobs(state,ready_at,id)');
     $db->exec('CREATE TABLE IF NOT EXISTS cache (k TEXT PRIMARY KEY, body TEXT NOT NULL, expires INTEGER NOT NULL)');
     $db->exec('CREATE TABLE IF NOT EXISTS limits (k TEXT PRIMARY KEY, n INTEGER NOT NULL, expires INTEGER NOT NULL)');
     $db->exec('CREATE TABLE IF NOT EXISTS addon_catalog_info (addon_id INTEGER PRIMARY KEY REFERENCES addons(id) ON DELETE CASCADE, body TEXT NOT NULL, updated_at INTEGER NOT NULL)');
@@ -413,15 +417,15 @@ function gv_http_json(string $url,array $headers=[],int $timeout=8,?int $maxUrlL
 }
 // Each enabled, type-compatible manifest receives its own concurrent stream
 // request. A timeout or HTTP error from one provider never blocks the others.
-function gv_stream_batch(array $requests,int $timeout=GV_STREAM_TIMEOUT,bool $diagnose=false,array $sessions=[],?SplQueue $jobs=null): Generator {
+function gv_stream_batch(array $requests,int $timeout=GV_STREAM_TIMEOUT,bool $diagnose=false,array $sessions=[],?SplQueue $jobs=null,?callable $stop=null): Generator {
     if(!$requests&&!$jobs)return;
     $mh=curl_multi_init();$active=[];$running=0;
     try{
         $queue=$jobs??new SplQueue();
         foreach($requests as $index=>$url)$queue->enqueue([$index,$url,$timeout]);
         $deadline=microtime(true)+GV_STREAM_BUDGET;
-        while((!$queue->isEmpty()||$active)&&microtime(true)<$deadline){
-            while(!$queue->isEmpty()&&(!$jobs||count($active)<GV_ADDON_BATCH_SIZE)){
+        while((!$queue->isEmpty()||$active)&&microtime(true)<$deadline&&(!$stop||!$stop())){
+            while(!$queue->isEmpty()&&(!$jobs||count($active)<GV_ADDON_BATCH_SIZE)&&(!$stop||!$stop())){
                 [$index,$url,$limit]=$queue->dequeue();
                 try{
                     [$ch,$state]=gv_http_open($url,[],$limit,null,$sessions[$index]??null);
@@ -455,7 +459,7 @@ function gv_stream_batch(array $requests,int $timeout=GV_STREAM_TIMEOUT,bool $di
             if(!$active||!$running)break;
             if(curl_multi_select($mh,0.5)===-1)usleep(10000);
         }
-        foreach($active as [$index,$ch,$state])yield [$index,null,'Provider search did not complete within the request time limit.'];
+        if(!$stop||!$stop())foreach($active as [$index,$ch,$state])yield [$index,null,'Provider search did not complete within the request time limit.'];
     }finally{
         foreach($active as [$index,$ch,$state]){curl_multi_remove_handle($mh,$ch);curl_close($ch);}
         curl_multi_close($mh);
@@ -466,13 +470,14 @@ function gv_tmdb_auth(string $credential,array &$query): array {
     if(!preg_match('#^[A-Za-z0-9._+/=~\-]{20,2048}$#D',$credential))throw new GvError('Enter a valid TMDB API key or Read Access Token.');
     return ['Authorization: Bearer '.$credential];
 }
-function gv_tmdb(PDO $db,string $key,string $path,array $params=[],int $ttl=1200): array {
+function gv_tmdb(PDO $db,string $key,string $path,array $params=[],int $ttl=1200,bool $cacheOnly=false): array {
     $credential=gv_open(gv_get($db,'tmdb_key'),$key);
     if($credential==='')throw new GvError('Configure your TMDB API credential in Admin first.');
     $params=['language'=>gv_get($db,'language','en-US')]+$params;
     $paramsKey=$params;$cache=hash('sha256',$path.'?'.http_build_query($paramsKey).'|'.hash('sha256',$credential));
     $s=$db->prepare('SELECT body FROM cache WHERE k=? AND expires>?');$s->execute([$cache,time()]);$body=$s->fetchColumn();
-    if($body!==false){$v=json_decode((string)$body,true);if(is_array($v)){gv_index_tmdb_safe($db,$path,$v);return $v;}}
+    if($body!==false){$v=json_decode((string)$body,true);if(is_array($v)){if(!$cacheOnly)gv_index_tmdb_safe($db,$path,$v);return $v;}}
+    if($cacheOnly)return [];
     $headers=gv_tmdb_auth($credential,$params);
     $data=gv_http_json(GV_TMDB.$path.'?'.http_build_query($params,'','&',PHP_QUERY_RFC3986),$headers,8);
     $json=json_encode($data,JSON_THROW_ON_ERROR|JSON_INVALID_UTF8_SUBSTITUTE);
@@ -647,12 +652,17 @@ function gv_catalog_poster(mixed $url): string {
     if(str_starts_with($url,'/'))return gv_image($url);
     try{[, $host]=gv_url_parts($url);gv_public_ip($host);return $url;}catch(Throwable $e){return '';}
 }
-function gv_catalog_items(PDO $db,string $key,array $addon,array $descriptor,array $extra): array {
+function gv_catalog_items(PDO $db,string $key,array $addon,array $descriptor,array $extra,bool $cacheOnly=false): array {
     $manifest=gv_manifest_url(gv_open($addon['manifest_enc'],$key));
     $base=substr($manifest,0,-strlen('/manifest.json'));
     $suffix=$extra?'/'.http_build_query($extra,'','&',PHP_QUERY_RFC3986):'';
     $url=$base.'/catalog/'.rawurlencode($descriptor['type']).'/'.rawurlencode($descriptor['id']).$suffix.'.json';
     $cacheKey=hash('sha256','stremio-catalog-v2|'.$addon['id'].'|'.$url);
+    if($cacheOnly){
+        $st=$db->prepare('SELECT body FROM cache WHERE k=?');$st->execute([$cacheKey]);$raw=$st->fetchColumn();$st->closeCursor();
+        $cached=is_string($raw)?json_decode($raw,true):null;
+        return is_array($cached)?$cached:['tiles'=>[],'count'=>0];
+    }
     $st=$db->prepare('SELECT body FROM cache WHERE k=? AND expires>?');$st->execute([$cacheKey,time()]);
     $raw=$st->fetchColumn();
     if(is_string($raw)){$cached=json_decode($raw,true);if(is_array($cached)){foreach($cached['tiles']??[] as $tile)gv_index_native($db,(int)$addon['id'],$descriptor['type'],$tile['id'],[],$tile['title'],$addon['name'].' - '.$descriptor['name'],$tile['poster']);return $cached;}}
@@ -670,15 +680,20 @@ function gv_catalog_items(PDO $db,string $key,array $addon,array $descriptor,arr
     foreach($tiles as $tile)gv_index_native($db,(int)$addon['id'],$descriptor['type'],$tile['id'],[],$tile['title'],$addon['name'].' - '.$descriptor['name'],$tile['poster']);
     return $result;
 }
-function gv_native_meta(PDO $db,string $key,int $addonId,string $type,string $metaId): array {
+function gv_native_meta(PDO $db,string $key,int $addonId,string $type,string $metaId,bool $cacheOnly=false): array {
     $st=$db->prepare('SELECT * FROM addons WHERE id=? AND enabled=1');$st->execute([$addonId]);$addon=$st->fetch();
     if(!$addon)throw new GvError('This add-on is no longer enabled.');
     $manifest=gv_manifest_url(gv_open($addon['manifest_enc'],$key));
     $base=substr($manifest,0,-strlen('/manifest.json'));
-    $meta=[];
-    try{$response=gv_http_json($base.'/meta/'.rawurlencode($type).'/'.rawurlencode($metaId).'.json',[],20,null);$meta=is_array($response['meta']??null)?$response['meta']:[];}catch(Throwable $e){}
+    $meta=[];$cacheKey=hash('sha256','native-meta-v1|'.$addonId.'|'.$manifest.'|'.$type.'|'.$metaId);
+    $q=$db->prepare('SELECT body FROM cache WHERE k=? AND expires>?');$q->execute([$cacheKey,time()]);$raw=$q->fetchColumn();$q->closeCursor();
+    if(is_string($raw)){$cached=json_decode($raw,true);if(is_array($cached)&&$cached)$meta=$cached;}
+    if(!$meta&&!$cacheOnly)try{
+        $response=gv_http_json($base.'/meta/'.rawurlencode($type).'/'.rawurlencode($metaId).'.json',[],20,null);$meta=is_array($response['meta']??null)?$response['meta']:[];
+        if($meta){try{$db->prepare('INSERT INTO cache(k,body,expires) VALUES(?,?,?) ON CONFLICT(k) DO UPDATE SET body=excluded.body,expires=excluded.expires')->execute([$cacheKey,json_encode($meta,JSON_THROW_ON_ERROR|JSON_INVALID_UTF8_SUBSTITUTE),time()+300]);}catch(Throwable $ignored){}}
+    }catch(Throwable $e){}
     if(!empty($meta['adult'])||!empty($meta['isAdult']))throw new GvError('This catalog does not support adult-only titles.');
-    if($meta)gv_index_native($db,$addonId,$type,$metaId,$meta,gv_text($meta['name']??$meta['title']??$metaId,220),$addon['name'],gv_catalog_poster($meta['poster']??''));
+    if($meta&&!$cacheOnly)gv_index_native($db,$addonId,$type,$metaId,$meta,gv_text($meta['name']??$meta['title']??$metaId,220),$addon['name'],gv_catalog_poster($meta['poster']??''));
     return $meta;
 }
 function gv_native_target(int $addon,string $type,string $id,string $catalog='',array $extra=[]): array {
@@ -742,6 +757,10 @@ function gv_stream_language(array $stream,array $hints): string {
     return $found?implode(' / ',$found):'Unknown';
 }
 function gv_stream_order(array $a,array $b,string $quality): int {
+    // Content agreement comes first; the existing language, size and quality
+    // priorities still apply within each confidence group.
+    $matchOrder=(int)(($a['matchStatus']??'native')==='unverified')<=>(int)(($b['matchStatus']??'native')==='unverified');
+    if($matchOrder!==0)return $matchOrder;
     $rank=static function($v){$lang=$v['language']??'Unknown';return $lang==='English'?0:(str_contains($lang,'English')?1:($lang==='Unknown'?2:3));};
     $languageOrder=$rank($a)<=>$rank($b);
     if($languageOrder!==0)return $languageOrder;
@@ -898,7 +917,9 @@ function gv_media_rewrite_hls(string $body,string $base,array $payload,array $co
             // content-type override belongs only to the parent URL; copying it
             // to binary segments could misclassify them as playlists.
             $ticket=gv_media_ticket($target,gv_media_child_mime($target),['request'=>$payload['h'],'response'=>[]],$cookies,(int)$payload['e'],$key,($payload['x']??false)===true);
-            return $memo[$target]=gv_media_url($ticket,($payload['x']??false)===true);
+            $child=gv_media_url($ticket,($payload['x']??false)===true);
+            if(defined('GV_STREAM_ENTRY')&&($payload['x']??false)===true&&($_GET['cast']??'')==='1')$child.='&cast=1';
+            return $memo[$target]=$child;
         }catch(Throwable $e){if(($payload['x']??false)===true)throw new GvError('Unable to protect playlist media URL.');return $reference;}
     };
     $body=str_replace(["\r\n","\r"],"\n",$body);$lines=explode("\n",$body);
@@ -909,7 +930,25 @@ function gv_media_rewrite_hls(string $body,string $base,array $payload,array $co
     }
     unset($line);return implode("\n",$lines);
 }
-function gv_media_output_headers(int $status,array $upstream,bool $playlist,array $overrides,int $length=0,string $mediaTitle=''): void {
+function gv_download_extension(string $type,string $declared='',string $url=''): string {
+    $types=['video/mp4'=>'mp4','video/webm'=>'webm','video/ogg'=>'ogv','video/quicktime'=>'mov','video/x-matroska'=>'mkv','video/x-msvideo'=>'avi','audio/mp4'=>'m4a','audio/mpeg'=>'mp3','audio/ogg'=>'ogg','audio/wav'=>'wav','audio/flac'=>'flac','video/mp2t'=>'ts','video/x-flv'=>'flv','application/dash+xml'=>'mpd'];
+    $mime=strtolower(trim(explode(';',$type,2)[0]));
+    if(isset($types[$mime]))return $types[$mime];
+    if(!in_array($mime,['','application/octet-stream','binary/octet-stream'],true))return '';
+    $hint=strtolower(trim(explode(';',$declared,2)[0]));
+    if(isset($types[$hint]))return $types[$hint];
+    $path=strtolower(rawurldecode((string)parse_url($url,PHP_URL_PATH)));
+    if(preg_match('/\.(mp4|m4v|webm|ogv|mov|mkv|avi|m4a|mp3|ogg|wav|flac|ts|m2ts|mts|flv|mpd)(?:\/|$)/D',$path,$m))return $m[1]==='m4v'?'mp4':$m[1];
+    return '';
+}
+function gv_download_filename(string $title,string $ext): string {
+    $title=trim(preg_replace('~[\x00-\x1f\x7f<>:"/\x5c|?*]~u','_',$title)??'',' .');
+    if(strlen($title)>180){$title=substr($title,0,180);while($title!==''&&!preg_match('//u',$title))$title=substr($title,0,-1);$title=rtrim($title,' .');}
+    if($title==='')$title='Video';
+    if(preg_match('/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i',$title))$title='_'.$title;
+    return str_ends_with(strtolower($title),'.'.$ext)?$title:$title.'.'.$ext;
+}
+function gv_media_output_headers(int $status,array $upstream,bool $playlist,array $overrides,int $length=0,string $mediaTitle='',string $mediaMime='',string $mediaUrl=''): void {
     foreach(['Content-Type','Content-Length','Content-Range','Accept-Ranges','Content-Encoding','Location','Set-Cookie'] as $name)header_remove($name);
     http_response_code($status);
     $type=$overrides['content-type']??($upstream['content-type']??'');
@@ -922,9 +961,13 @@ function gv_media_output_headers(int $status,array $upstream,bool $playlist,arra
             $fallback=preg_replace('/[^a-zA-Z0-9 ._-]/','_',$name)?:'Video';
             header('Content-Disposition: inline; filename="'.$fallback.'"; filename*=UTF-8\'\''.rawurlencode($name));
         }else header('Content-Disposition: inline');}
-    if(!$playlist && ($_GET['download']??'')==='1' && in_array($status,[200,206],true) && preg_match('~^video/(mp4|webm|ogg|quicktime|x-matroska|x-msvideo)(?:;|$)~i',$type,$match)){
-        $ext=['mp4'=>'mp4','webm'=>'webm','ogg'=>'ogv','quicktime'=>'mov','x-matroska'=>'mkv','x-msvideo'=>'avi'][strtolower($match[1])];
-        header('Content-Disposition: attachment; filename="GameChanger-video.'.$ext.'"');
+    if(!$playlist&&($_GET['download']??'')==='1'&&in_array($status,[200,206],true)){
+        $ext=gv_download_extension($type,$mediaMime,$mediaUrl);
+        if($ext!==''){
+            $name=gv_download_filename($mediaTitle,$ext);
+            $fallback=preg_replace('/[^a-zA-Z0-9 ._-]/','_',$name)?:'Video.'.$ext;
+            header('Content-Disposition: attachment; filename="'.$fallback.'"; filename*=UTF-8\'\''.rawurlencode($name));
+        }
     }
     if($playlist)header('Content-Length: '.$length);
     else{
@@ -945,9 +988,19 @@ function gv_media_fail(int $status,string $message): never {
 }
 function gv_media_serve(string $key): never {
     $method=strtoupper((string)($_SERVER['REQUEST_METHOD']??'GET'));
-    if(!in_array($method,['GET','HEAD'],true))gv_media_fail(405,'Method not allowed.');
+    if(!in_array($method,['GET','HEAD','OPTIONS'],true))gv_media_fail(405,'Method not allowed.');
     try{$payload=gv_media_ticket_open(gv_scalar($_GET['ticket']??'',8000),$key);}
     catch(Throwable $e){gv_media_fail(403,$e instanceof GvError?$e->getMessage():'Invalid media route.');}
+    // Receivers have no PHP session. Permit credential-free cross-origin media
+    // requests only for an already validated, independently authorized ticket.
+    $castRequest=defined('GV_STREAM_ENTRY')&&($payload['x']??false)===true&&($_GET['cast']??'')==='1';
+    if($castRequest){
+        header('Access-Control-Allow-Origin: *');
+        header('Access-Control-Allow-Methods: GET, HEAD, OPTIONS');
+        header('Access-Control-Allow-Headers: Range, If-Range, Content-Type, Accept');
+        header('Access-Control-Expose-Headers: Accept-Ranges, Content-Range, Content-Length, Content-Type');
+        if($method==='OPTIONS'){http_response_code(204);header('Content-Length: 0');exit;}
+    }elseif($method==='OPTIONS')gv_media_fail(405,'Method not allowed.');
     $range=(string)($_SERVER['HTTP_RANGE']??'');
     if($range!==''&&!preg_match('/^bytes=(?:[0-9]+-[0-9]*|-[0-9]+)$/D',$range))gv_media_fail(416,'Invalid byte range.');
     $ifRange=gv_media_header_value($_SERVER['HTTP_IF_RANGE']??'',512)??'';
@@ -1003,7 +1056,7 @@ function gv_media_serve(string $key): never {
                     if(strlen($state->body)+$length>8*1024*1024){$state->tooLarge=true;return 0;}
                     $state->body.=$chunk;return $received;
                 }
-                if(!$state->sent){gv_media_output_headers($status,$state->headers,false,$payload['r'],0,(string)($payload['t']??''));$state->sent=true;}
+                if(!$state->sent){gv_media_output_headers($status,$state->headers,false,$payload['r'],0,(string)($payload['t']??''),(string)($payload['m']??''),$current);$state->sent=true;}
                 echo $chunk;if(function_exists('flush'))@flush();
                 return connection_aborted()?0:$received;
             }]);
@@ -1031,27 +1084,274 @@ function gv_media_serve(string $key): never {
             continue;
         }
         if($status<200||$status>=300)gv_media_fail($status===404?404:502,'The media provider rejected this request (upstream HTTP '.$status.').');
-        if($method==='HEAD'){if(($payload['x']??false)===true && preg_match('~^(?:text/html|application/xhtml\+xml)\b~i',(string)($state->headers['content-type']??'')))gv_media_fail(502,'The media provider returned a web page instead of video.');gv_media_output_headers($status,$state->headers,false,$payload['r'],0,(string)($payload['t']??''));exit;}
+        if($method==='HEAD'){if(($payload['x']??false)===true && preg_match('~^(?:text/html|application/xhtml\+xml)\b~i',(string)($state->headers['content-type']??'')))gv_media_fail(502,'The media provider returned a web page instead of video.');gv_media_output_headers($status,$state->headers,false,$payload['r'],0,(string)($payload['t']??''),(string)($payload['m']??''),$current);exit;}
         if($state->playlist===null){
             $probe=ltrim($state->sniff,"\xEF\xBB\xBF \t\r\n");$state->playlist=str_starts_with($probe,'#EXTM3U');
             if($state->playlist)$state->body=$state->sniff;
-            elseif(!$state->sent){gv_media_output_headers($status,$state->headers,false,$payload['r'],0,(string)($payload['t']??''));$state->sent=true;echo $state->sniff;}
+            elseif(!$state->sent){gv_media_output_headers($status,$state->headers,false,$payload['r'],0,(string)($payload['t']??''),(string)($payload['m']??''),$current);$state->sent=true;echo $state->sniff;}
         }
         if($state->playlist){
             try{$rewritten=gv_media_rewrite_hls($state->body,$current,$payload,$cookies,$key);}catch(Throwable $e){gv_media_fail(502,'Unable to protect playlist media URL.');}
-            gv_media_output_headers($status,$state->headers,true,$payload['r'],strlen($rewritten),(string)($payload['t']??''));
+            gv_media_output_headers($status,$state->headers,true,$payload['r'],strlen($rewritten),(string)($payload['t']??''),(string)($payload['m']??''),$current);
             echo $rewritten;
-        }elseif(!$state->sent)gv_media_output_headers($status,$state->headers,false,$payload['r'],0,(string)($payload['t']??''));
+        }elseif(!$state->sent)gv_media_output_headers($status,$state->headers,false,$payload['r'],0,(string)($payload['t']??''),(string)($payload['m']??''),$current);
         exit;
     }
 }
-function gv_candidates_from_stream_response(array $data,string $name,string $diagnostic,int $providerOrder,string $quality): array {
-    $list=is_array($data['streams']??null)?$data['streams']:[];$local=[];$n=0;$headerRequired=0;$drmRequired=0;$noDirect=0;$invalidMedia=0;$formatHints=0;
+// Identity verification uses the canonical metadata already fetched for this
+// title. It never resolves another media URL, probes a signed video, or guesses
+// an identity from a provider's display name.
+function gv_content_norm(mixed $value): string {
+    if(!is_string($value)||$value===''||strlen($value)>600||!preg_match('//u',$value))return '';
+    $value=html_entity_decode($value,ENT_QUOTES|ENT_HTML5,'UTF-8');
+    if(class_exists('Normalizer')){
+        $normalized=Normalizer::normalize($value,Normalizer::FORM_D);if(is_string($normalized))$value=$normalized;
+    }
+    $value=preg_replace('/\p{Mn}+/u','',$value)??$value;
+    $value=function_exists('mb_strtolower')?mb_strtolower($value,'UTF-8'):strtolower($value);
+    return trim(preg_replace('/[^\p{L}\p{N}]+/u',' ',$value)??'');
+}
+function gv_content_title_matches(string $value,array $aliases): bool {
+    $value=gv_content_norm($value);if($value==='')return false;
+    $edition=preg_replace('/ (?:extended(?: cut| edition)?|directors cut|director s cut|theatrical cut|unrated(?: cut)?|remastered(?: edition)?)$/D','',$value)??$value;
+    $compact=str_replace(' ','',$value);
+    $articleless=static fn($name)=>preg_replace('/^(?:the|a|an) /D','',$name)??$name;
+    foreach($aliases as $alias)if($value===$alias||$compact===str_replace(' ','',$alias)||($edition!==$value&&$edition===$alias)||$articleless($edition)===$articleless($alias))return true;
+    return false;
+}
+function gv_content_year(mixed $value): int {
+    return is_scalar($value)&&preg_match('/^((?:19|20)[0-9]{2})(?:$|-[0-9]{2}(?:-[0-9]{2}(?:T[0-9:.+Z-]+)?)?$)/D',trim((string)$value),$m)?(int)$m[1]:0;
+}
+function gv_content_runtime(mixed $value,string $unit='minutes'): ?float {
+    if(is_numeric($value)){
+        $n=(float)$value;if($unit==='seconds')$n/=60;elseif($unit==='milliseconds')$n/=60000;
+        return is_finite($n)&&$n>0&&$n<=720?$n:null;
+    }
+    if(!is_string($value)||strlen($value)>40)return null;
+    $s=trim($value);
+    if(preg_match('/^(\d{1,2})\s*h(?:ours?)?\s*(?:(\d{1,2})\s*m(?:in(?:utes?)?)?)?$/iD',$s,$m))return min(720,(int)$m[1]*60+(int)($m[2]??0));
+    if(preg_match('/^(\d{1,3})\s*(?:m|min|minutes)$/iD',$s,$m))return (float)$m[1];
+    return null;
+}
+function gv_content_expected(array $details,string $type,int $id,string $imdb,int $season,int $episode,array $selectedEpisode=[]): array {
+    $aliases=[];
+    foreach(['title','original_title','name','original_name'] as $field){
+        $title=gv_content_norm($details[$field]??null);if($title!=='')$aliases[]=$title;
+    }
+    $alternatives=$details['alternative_titles']['titles']??$details['alternative_titles']['results']??[];
+    foreach(is_array($alternatives)?array_slice($alternatives,0,100):[] as $item){
+        if(!is_array($item))continue;$title=gv_content_norm($item['title']??null);if($title!=='')$aliases[]=$title;
+    }
+    if($type==='tv'&&is_array($details['origin_country']??null)){
+        // Common release filenames append a market to otherwise identical show
+        // names. Add only the country actually present in the canonical record.
+        $suffixes=[];foreach($details['origin_country'] as $country){
+            if($country==='US')$suffixes=array_merge($suffixes,['us','usa']);
+            elseif($country==='GB')$suffixes=array_merge($suffixes,['uk','gb']);
+            elseif($country==='CA')$suffixes[]='ca';
+            elseif($country==='AU')$suffixes[]='au';
+        }
+        $baseAliases=$aliases;foreach($baseAliases as $alias)foreach($suffixes as $suffix)$aliases[]=$alias.' '.$suffix;
+    }
+    $year=gv_content_year($type==='tv'?($details['first_air_date']??null):($details['release_date']??null));
+    $episodeYear=$type==='tv'?gv_content_year($selectedEpisode['air_date']??null):0;
+    return ['type'=>$type,'tmdb'=>$id,'imdb'=>$imdb,'aliases'=>array_values(array_unique($aliases)),
+        'year'=>$year,'episodeYear'=>$episodeYear,'season'=>$season,'episode'=>$episode,
+        'runtime'=>gv_content_runtime($type==='tv'?($selectedEpisode['runtime']??null):($details['runtime']??null))];
+}
+function gv_content_number(mixed $v,int $max): ?int {
+    if(!(is_int($v)||is_string($v))||!preg_match('/^[0-9]{1,10}$/D',(string)$v))return null;
+    $n=(int)$v;return $n>=0&&$n<=$max?$n:null;
+}
+function gv_content_filename(mixed $input,bool $explicit=false): array {
+    if(!is_string($input)||$input===''||strlen($input)>700||!preg_match('//u',$input))return [];
+    $s=trim($input);if($s===''||preg_match('~https?://~i',$s))return [];
+    // Free-form source labels are not titles unless they resemble a named
+    // release/episode. In particular, "1080p / 2025 / English" isn't evidence.
+    $fileLike=$explicit||preg_match('~\.(?:mkv|mp4|m4v|avi|mov|webm|m2ts|ts|m3u8|mpd)$~iD',$s)||preg_match('~[\[(](?:19|20)\d{2}[\])]|\bS\d{1,3}[ ._-]*E\d{1,4}\b|(?:[ ._\-])(?:19|20)\d{2}(?:$|[ ._\-]+(?:[0-9]{3,4}p|WEB[ ._-]?DL|WEBRip|BluRay|HDTV)\b)~i',$s);
+    if(!$fileLike)return [];
+    if($explicit)$s=basename(str_replace('\\','/',$s));
+    $s=preg_replace('~\.(?:mkv|mp4|m4v|avi|mov|webm|m2ts|ts|m3u8|mpd)$~iD','',$s)??$s;
+    $s=preg_replace('~^\s*(?:\[[^\]\r\n]{1,80}\]\s*)+~','',$s)??$s;
+    $s=preg_replace('~^\s*(?:title|movie|film|filename|file)\s*:\s*~i','',$s)??$s;
+    $result=[];
+    if(preg_match('~(?<![a-z0-9])S(\d{1,3})[ ._-]*E(\d{1,4})(?!\d)|(?<![a-z0-9])(\d{1,3})x(\d{1,3})(?!\d)~i',$s,$m,PREG_OFFSET_CAPTURE)){
+        $result['season']=(int)($m[1][0]!==''?$m[1][0]:($m[3][0]??0));
+        $result['episode']=(int)($m[2][0]!==''?$m[2][0]:($m[4][0]??0));
+        $s=substr($s,0,$m[0][1]);
+    }
+    // Strip technical suffixes first, then choose the last year so titles like
+    // "Class of 1984 (1982)" retain their title's own numbers.
+    $parts=preg_split('~[ ._\-\[|•]+(?:\d{3,4}p|4K|8K|WEB[ ._-]?DL|WEBRip|BluRay|BDRip|HDRip|HDTV|x26[45]|HEVC|H264|H265)(?=$|[ ._\-\]|•])~iu',$s,2);
+    $stem=trim($parts[0]??$s," \t._-|");
+    // Parenthesized/bracketed years remain meaningful with provider suffixes
+    // such as "(1994) | English", unlike a bare technical number.
+    if(preg_match('~^(.+?)[ ._\s-]*[\[(]((?:19|20)\d{2})[\])](?=$|[ ._\s|•,;:\-])~u',$stem,$m)
+        ||preg_match('~^(.+)[ ._\s(•|\-]+((?:19|20)\d{2})[) ._\s|•\-]*$~uD',$stem,$m)){
+        $result['title']=trim($m[1],' ._-()[]|');$result['year']=(int)$m[2];
+    }elseif(isset($result['season']))$result['title']=trim($stem,' ._-()');
+    if(isset($result['title'])){
+        $title=gv_content_norm($result['title']);
+        $meaningful=trim(preg_replace('/(?:^| )(?:movie|video|stream|file|episode|series|show|season|unknown|direct|english|dual|multi|audio|download|play|[0-9]{3,4}p|[48]k|hdr|hevc|web|dl|webrip|bluray|h264|h265)(?= |$)/i',' ',$title)??'');
+        if($title===''||!preg_match('/\p{L}/u',$meaningful)){
+            // "1917", "2012", "24" etc. are real titles. A numeric stem only
+            // counts as identity evidence if it exactly matches a known title.
+            if(preg_match('/^[0-9]{1,4}$/D',$title))$result['numericTitle']=true;
+            else unset($result['title']);
+        }
+    }
+    return $result;
+}
+function gv_content_match(array $stream,array $hints,array $expected): string {
+    if(!$expected)return 'native'; // Add-on-native IDs are not TMDB identities.
+    $tv=$expected['type']==='tv';$idsMatch=false;$titleMatch=false;$yearMatch=false;$seasonMatch=false;$episodeMatch=false;
+    $titleConflict=false;$explicitTitleConflict=false;
+    $records=[[$stream,false],[$hints,false]];
+    foreach([$stream,$hints] as $source)foreach(['meta','metadata','video','videoMetadata','external_ids','externalIds'] as $key){
+        if(is_array($source[$key]??null))$records[]=[$source[$key],in_array($key,['meta','metadata'],true)];
+    }
+    foreach($records as [$record,$metadata]){
+        $declared=strtolower(is_string($record['mediaType']??$record['media_type']??$record['type']??null)?($record['mediaType']??$record['media_type']??$record['type']):'');
+        $kind=in_array($declared,['series','tv','tvshow','show'],true)?'tv':($declared==='movie'?'movie':'');
+        if($kind!==''&&$kind!==$expected['type'])return 'mismatch';
+        $episodeRecord=$tv&&in_array($declared,['episode','video'],true);
+        $seriesScope=$tv&&$kind==='tv';
+        foreach(['id','videoId','video_id','imdb','imdbId','imdb_id','tmdb','tmdbId','tmdb_id','seriesImdbId','seriesTmdbId','showImdbId','showTmdbId'] as $field){
+            $v=$record[$field]??null;if(!is_string($v)&&!is_int($v))continue;$v=trim((string)$v);
+            $kindId='';$id='';$s=null;$e=null;
+            if(preg_match('/^(tt[0-9]{5,15})(?::([0-9]{1,3}):([0-9]{1,4}))?$/iD',$v,$m)){
+                $kindId='imdb';$id=strtolower($m[1]);if(isset($m[2],$m[3])){$s=(int)$m[2];$e=(int)$m[3];}
+            }elseif(preg_match('/^tmdb:(?:(movie|series|tv):)?([1-9][0-9]{0,9})(?::([0-9]{1,3}):([0-9]{1,4}))?$/iD',$v,$m)){
+                if($m[1]!==''&&(strtolower($m[1])==='movie')===$tv)return 'mismatch';
+                $kindId='tmdb';$id=(string)(int)$m[2];if(isset($m[3],$m[4])){$s=(int)$m[3];$e=(int)$m[4];}
+            }elseif(stripos($field,'tmdb')!==false&&preg_match('/^[1-9][0-9]{0,9}$/D',$v)){
+                $kindId='tmdb';$id=(string)(int)$v;
+            }
+            if($kindId==='')continue;
+            if($s!==null){if(!$tv||$s!==$expected['season']||$e!==$expected['episode'])return 'mismatch';$seasonMatch=$episodeMatch=true;}
+            $canonical=(string)$expected[$kindId];if($canonical==='')continue;
+            if($id===$canonical){$idsMatch=true;continue;}
+            // A bare ID on TV streams can name the episode rather than its
+            // parent series; only reject it if it explicitly denotes the show.
+            if(!$tv||$seriesScope||$s!==null||preg_match('/^(?:series|show)/i',$field))return 'mismatch';
+        }
+        $titleFields=$tv?['seriesTitle','series_title','showTitle','show_title']:['movieTitle','movie_title','mediaTitle','media_title','originalTitle','original_title'];
+        if($metadata&&(!$tv||$seriesScope))$titleFields=array_merge($titleFields,['title','name']);
+        foreach($titleFields as $field){
+            $value=$record[$field]??null;if(!is_string($value)||gv_content_norm($value)===''||!$expected['aliases'])continue;
+            if(gv_content_title_matches($value,$expected['aliases']))$titleMatch=true;
+            else{$titleConflict=true;if(!in_array($field,['title','name','originalTitle','original_title'],true))$explicitTitleConflict=true;}
+        }
+        $yearFields=$tv?['seriesYear','series_year','first_air_date','firstAirDate','year','releaseYear','release_year']:['year','releaseYear','release_year','release_date','releaseDate','releaseInfo','release_info','released'];
+        foreach($yearFields as $field){
+            $y=gv_content_year($record[$field]??null);if(!$y||!$expected['year'])continue;
+            $explicitSeriesYear=$tv&&in_array($field,['seriesYear','series_year','first_air_date','firstAirDate'],true);
+            if($explicitSeriesYear&&$y!==$expected['year'])return 'mismatch';
+            if($y===$expected['year']||($tv&&$expected['episodeYear']&&$y===$expected['episodeYear']))$yearMatch=true;
+            elseif(!$tv||($seriesScope&&!$episodeRecord))return 'mismatch';
+            // An unscoped TV year may be the episode's air year; don't guess.
+        }
+        if($tv){
+            foreach(['season','seasonNumber','season_number'] as $field){$n=gv_content_number($record[$field]??null,999);if($n!==null){if($n!==$expected['season'])return 'mismatch';$seasonMatch=true;}}
+            foreach(['episode','episodeNumber','episode_number'] as $field){$n=gv_content_number($record[$field]??null,9999);if($n!==null){if($n!==$expected['episode'])return 'mismatch';$episodeMatch=true;}}
+        }
+        if($expected['runtime']!==null){
+            $fields=$tv?['episodeRuntime'=>'minutes','episodeRuntimeMinutes'=>'minutes','episodeDurationSeconds'=>'seconds']:['runtime'=>'minutes','runtimeMinutes'=>'minutes','durationMinutes'=>'minutes','durationSeconds'=>'seconds','durationMs'=>'milliseconds'];
+            if($episodeRecord)$fields+=['runtime'=>'minutes','runtimeMinutes'=>'minutes','durationSeconds'=>'seconds'];
+            foreach($fields as $field=>$unit){
+                $runtime=gv_content_runtime($record[$field]??null,$unit);
+                if($runtime!==null&&abs($runtime-$expected['runtime'])>max($tv?10:15,$expected['runtime']*($tv ? .35 : .25)))return 'mismatch';
+            }
+        }
+    }
+    $names=[];
+    if(is_string($stream['name']??null)&&gv_content_title_matches($stream['name'],$expected['aliases']))$titleMatch=true;
+    foreach([$stream,$hints] as $source)foreach(['filename','fileName','videoFilename'] as $field)if(is_string($source[$field]??null))$names[]=[$source[$field],true];
+    foreach(['title','description'] as $field)if(is_string($stream[$field]??null)&&strlen($stream[$field])<=3000)foreach(array_slice(preg_split('/\R/u',$stream[$field])?:[],0,6) as $line){
+        $plain=preg_replace('~^\s*(?:movie|title|film)\s*:\s*~i','',$line)??$line;
+        if(gv_content_title_matches(trim($plain),$expected['aliases']))$titleMatch=true;
+        if(!$tv&&preg_match('~^\s*(?:release[ _-]?year|year|released)\s*[:=]\s*((?:19|20)\d{2})\s*$~iD',$line,$m)&&$expected['year']){
+            if((int)$m[1]!==$expected['year'])return 'mismatch';$yearMatch=true;
+        }
+        $names[]=[$line,false];
+    }
+    // Some providers advertise a requested ID but link to a differently named
+    // release. Read a recognizable media filename from the URL path only;
+    // no query parameters, remote file requests, or token/opaque-ID guessing.
+    if(!$tv&&is_string($stream['url']??null)&&strlen($stream['url'])<=8192){
+        $path=parse_url($stream['url'],PHP_URL_PATH);
+        if(is_string($path)){
+            $filename=rawurldecode(basename($path));
+            if(preg_match('~\.(?:mkv|mp4|m4v|avi|mov|webm|m2ts|ts|m3u8|mpd)$~iD',$filename)
+                &&preg_match('~[ ._\[(\-](?:19|20)\d{2}(?=$|[ ._\])\-])~',$filename)){
+                $names[]=[$filename,true];
+            }
+            // Only consider a parent folder when it is a fully named release;
+            // never treat random IDs, CDN folders or signed tokens as identities.
+            $folder=rawurldecode(basename(dirname($path)));
+            if(strlen($folder)<=250){
+                $folderRelease=gv_content_filename($folder,true);
+                $namedFolder=isset($folderRelease['title'],$folderRelease['year'])&&gv_content_title_matches($folderRelease['title'],$expected['aliases']);
+                if($namedFolder||preg_match('~(?:\((?:19|20)\d{2}\)|[ ._\-](?:19|20)\d{2}(?:[ ._\-]+(?:[0-9]{3,4}p|WEB[ ._-]?DL|WEBRip|BluRay)\b))~i',$folder))$names[]=[$folder,true];
+            }
+        }
+    }
+    foreach($names as [$name,$explicit]){
+        $file=gv_content_filename($name,$explicit);if(!$file)continue;
+        if(isset($file['season'],$file['episode'])){
+            if(!$tv||$file['season']!==$expected['season']||$file['episode']!==$expected['episode'])return 'mismatch';
+            $seasonMatch=$episodeMatch=true;
+        }
+        $same=isset($file['title'])&&gv_content_title_matches($file['title'],$expected['aliases']);
+        if(!empty($file['numericTitle'])&&!$same)unset($file['title']);
+        if($same)$titleMatch=true;
+        // A movie release header carrying both a name and a year is strong
+        // evidence. Do not infer a title from opaque URLs or technical labels.
+        if(!$tv&&isset($file['title'],$file['year'])&&$expected['year']){
+            if($file['year']!==$expected['year'])return 'mismatch';
+            if($same)$yearMatch=true;
+            elseif($expected['aliases']){
+                if($explicit)return 'mismatch';
+                $titleConflict=true;
+            }
+        }
+        if($tv&&$same&&isset($file['year'])&&$expected['year']){
+            // A filename year can denote the first season or the episode.
+            // Reject years outside the plausible series/episode air window.
+            if($file['year']<$expected['year']-1||($expected['episodeYear']&&$file['year']>$expected['episodeYear']+1))return 'mismatch';
+        }
+        if($tv&&isset($file['title'],$file['season'])&&!$same&&$expected['aliases']){
+            if($explicit)return 'mismatch';
+            $titleConflict=true;
+        }
+    }
+    // Explicit different titles are not made trustworthy merely by an echoed ID.
+    // A translated/alternate label accompanied by the canonical ID is ambiguous,
+    // so leave it unverified unless another title signal matches.
+    if($explicitTitleConflict&&(!$tv||!$titleMatch))return 'mismatch';
+    if($titleConflict&&!$titleMatch)return $idsMatch?'unverified':'mismatch';
+    if(!$tv&&$titleConflict)return 'unverified';
+    if($tv)return ($idsMatch||$titleMatch)&&$seasonMatch&&$episodeMatch?'matched':'unverified';
+    // An echoed IMDb/TMDB ID is NOT independent release evidence. A movie
+    // must have the requested name AND release year, not merely its lookup ID.
+    return $titleMatch&&$yearMatch?'matched':'unverified';
+}
+
+function gv_candidates_from_stream_response(array $data,string $name,string $diagnostic,int $providerOrder,string $quality,array $expected=[]): array {
+    $list=is_array($data['streams']??null)?$data['streams']:[];$local=[];$n=0;$headerRequired=0;$drmRequired=0;$noDirect=0;$invalidMedia=0;$formatHints=0;$wrongContent=0;$unverified=0;
     foreach($list as $stream){
         ++$n;
         if(!is_array($stream)||!is_string($stream['url']??null)||!empty($stream['infoHash'])){++$noDirect;continue;}
         $hints=is_array($stream['behaviorHints']??null)?$stream['behaviorHints']:[];
         if(!empty($stream['drm'])||!empty($hints['drm'])){++$drmRequired;continue;}
+        $match=gv_content_match($stream,$hints,$expected);
+        if($match==='mismatch'){++$wrongContent;continue;}
+        if($match==='unverified'){
+            ++$unverified;
+            // Accuracy over a wrong movie: no automatic/direct/export fallback
+            // to an unidentified TMDB movie. TV/native behavior is unchanged.
+            if(($expected['type']??'')==='movie')continue;
+        }
         $proxyHeaders=gv_media_proxy_headers($stream,$hints);
         if($proxyHeaders===null){++$headerRequired;continue;}
         // notWebReady by itself is a format/transport hint, not a DRM
@@ -1080,7 +1380,7 @@ function gv_candidates_from_stream_response(array $data,string $name,string $dia
         // PHP gateway intentionally does not guess. HLS and direct URL streams
         // are routed safely below; plain DASH remains available to dash.js.
         if(!empty($proxyHeaders['present'])&&str_contains(strtolower($mime),'dash+xml')){++$headerRequired;continue;}
-        $local[]=['provider'=>$name,'label'=>$label!==''?$label:'Direct video','detail'=>$detail,'language'=>gv_stream_language($stream,$hints),'url'=>$url,'host'=>$host,'mime'=>$mime,'proxyHeaders'=>$proxyHeaders,'size'=>gv_size_bytes($stream,$hints),'providerOrder'=>$providerOrder,'streamOrder'=>$n];
+        $local[]=['provider'=>$name,'label'=>$label!==''?$label:'Direct video','detail'=>$detail,'language'=>gv_stream_language($stream,$hints),'url'=>$url,'host'=>$host,'mime'=>$mime,'proxyHeaders'=>$proxyHeaders,'size'=>gv_size_bytes($stream,$hints),'providerOrder'=>$providerOrder,'streamOrder'=>$n,'matchStatus'=>$match];
     }
     // Rank the provider's whole response before bounding retained candidates.
     usort($local,static fn($a,$b)=>gv_stream_order($a,$b,$quality));
@@ -1089,7 +1389,9 @@ function gv_candidates_from_stream_response(array $data,string $name,string $dia
         .($headerRequired?' '.$headerRequired.' contain unsupported or unsafe proxy headers.':'')
         .($drmRequired?' '.$drmRequired.' require DRM.':'')
         .($noDirect?' '.$noDirect.' have no direct HTTPS media URL.':'')
-        .($invalidMedia?' '.$invalidMedia.' failed HTTPS or media validation.':'');
+        .($invalidMedia?' '.$invalidMedia.' failed HTTPS or media validation.':'')
+        .($wrongContent?' '.$wrongContent.' rejected for conflicting media identity, release year, episode, or runtime.':'')
+        .($unverified?' '.$unverified.(($expected['type']??'')==='movie'?' excluded: matching movie title and release year could not be confirmed.':' lack enough identity evidence and remain unverified fallbacks.'):'');
     return [$local,$summary];
 }
 // Routing hint only. It never grants permission or bypasses provider validation.
@@ -1109,8 +1411,56 @@ function gv_bot_supported(array $c): bool {
         ||str_contains($mime,'mpegurl')||in_array($mime,['video/mp4','video/mp2t'],true)
         ||preg_match('~[?&](format|type)=(hls|m3u8|ts|mpegts|m2ts)(&|$)~i',$c['url']);
 }
-function gv_streams(PDO $db,string $key,string $type,string $imdb,int $tmdb,int $season,int $episode,bool $diagnose=false,int $nativeAddon=0,string $nativeType='',string $nativeId='',string $mediaTitle='',bool $bot=false): array {
-    $out=[];$warnings=[];$seen=[];$candidates=[];$requests=[];$providers=[];$addonType=$nativeAddon?$nativeType:($type==='tv'?'series':'movie');
+// Convert candidates with the same validation and protected media tickets as
+// the existing player. Progressive discovery and the final list share this.
+function gv_browser_candidate(array $candidate,array $cookies,string $key,string $mediaTitle,array &$warnings): ?array {
+    try{gv_public_ip($candidate['host']);}catch(GvError $e){$warnings[]=$candidate['provider'].': Media host validation failed: '.$e->getMessage();return null;}
+    $candidate['playbackUrl']=$candidate['url'];$candidate['directAllowed']=empty($candidate['proxyHeaders']['present'])&&empty($cookies);
+    if(gv_media_gateway_needed($candidate)){
+        try{
+            $ticket=gv_media_ticket($candidate['url'],$candidate['mime']??'',$candidate['proxyHeaders']??['request'=>[],'response'=>[]],$cookies,time()+28800,$key,false,$mediaTitle);
+            $candidate['playbackUrl']=gv_media_url($ticket);
+            $candidate['downloadUrl']=gv_media_url($ticket).'&download=1';
+        }catch(Throwable $e){/* Keep the existing direct fallback. */}
+    }
+    $candidate['externalUrl']='';$candidate['externalError']='';
+    try{
+        $externalTicket=gv_media_ticket($candidate['url'],$candidate['mime']??'',$candidate['proxyHeaders']??[],$cookies,time()+14400,$key,true,$mediaTitle);
+        $candidate['downloadUrl']=gv_media_url($externalTicket).'&download=1';
+        $candidate['externalUrl']=gv_media_url($externalTicket,true,$mediaTitle);
+    }catch(Throwable $e){$candidate['externalError']=$e instanceof GvError?$e->getMessage():'Unable to create protected playback ticket.';}
+    unset($candidate['host'],$candidate['proxyHeaders']);
+    return $candidate;
+}
+function gv_watch_wire_sources(array $sources): array {
+    $out=[];
+    foreach($sources as $s){
+        $out[]=['url'=>$s['url'],'playbackUrl'=>$s['playbackUrl']??$s['url'],'externalUrl'=>$s['externalUrl']??'','downloadUrl'=>$s['downloadUrl']??'','externalError'=>$s['externalError']??'','directAllowed'=>!empty($s['directAllowed']),'mime'=>$s['mime']??'','language'=>$s['language']??'Unknown','hdr'=>(bool)preg_match('/\bHDR(?:10)?\b/i',($s['label']??'').' '.($s['detail']??'')),'early'=>!empty($s['early']),'providerId'=>(int)($s['providerId']??0),'matchStatus'=>$s['matchStatus']??'native','providerName'=>gv_text(preg_replace('~https?://\S+~i','[URL hidden]',(string)($s['provider']??''))??'',80),'sourceFingerprint'=>substr(hash('sha256',(string)$s['url']),0,12)];
+    }
+    return $out;
+}
+function gv_watch_emit(array $event): void {
+    echo json_encode($event,JSON_THROW_ON_ERROR|JSON_INVALID_UTF8_SUBSTITUTE|JSON_UNESCAPED_SLASHES)."\n";
+    // Shared hosts may still buffer at the reverse proxy; the browser can
+    // consume the same event stream when that response completes.
+    if(ob_get_level()>0)@ob_flush();
+    flush();
+}
+function gv_watch_metadata(array $details,array $meta,array $selectedEpisode,bool $nativeRoute,int $catalogAddonId,string $nativeType,string $nativeMetaId,string $playId,array $nativeTarget,array $nativeBack,array $nativeVideos,string $type,int $id,int $season,int $episode,string $mediaTitle,string $episodeTitle=''): array {
+    $poster=$nativeRoute?gv_catalog_poster($meta['poster']??''):gv_image($details['poster_path']??null,'w185');
+    $image=$nativeRoute?gv_catalog_poster($meta['background']??$meta['poster']??''):(gv_image($selectedEpisode['still_path']??$details['backdrop_path']??null,'w780')?:gv_image($details['poster_path']??null));
+    $facts=[];$date=gv_text($details['release_date']??$details['first_air_date']??$meta['year']??$meta['releaseInfo']??'');if(preg_match('/^[0-9]{4}/',$date,$m))$facts[]=$m[0];
+    $genre=$details['genres'][0]??'';$genre=gv_text(is_array($genre)?($genre['name']??''):$genre);if($genre!=='')$facts[]=$genre;
+    $watch=$nativeRoute?array_replace($nativeTarget,['view'=>'watch','video'=>$playId]):['view'=>'watch','type'=>$type,'id'=>$id,'season'=>$season,'episode'=>$episode];
+    $back=$nativeRoute?(count($nativeVideos)>1?$nativeTarget:$nativeBack):['view'=>'title','type'=>$type,'id'=>$id,'season'=>$season,'episode'=>$episode];
+    return ['event'=>'meta','title'=>gv_title($details),'mediaTitle'=>$mediaTitle,'poster'=>$poster,'backdrop'=>$nativeRoute?'':gv_image($details['backdrop_path']??null,'w1280'),'facts'=>$facts,'episode'=>$nativeRoute?$episodeTitle:($type==='tv'?'S'.$season.' E'.$episode:''),'episodeLine'=>!$nativeRoute&&$type==='tv'?'Season '.$season.' · Episode '.$episode.' '.gv_text($selectedEpisode['name']??''):'',
+        'key'=>$nativeRoute?'native:'.$catalogAddonId.':'.hash('sha256',json_encode([$nativeType,$nativeMetaId,$playId],JSON_INVALID_UTF8_SUBSTITUTE)):$type.':'.$id.($type==='tv'?':'.$season.':'.$episode:''),
+        'watch'=>gv_url($watch),'back'=>gv_url($back),'backLabel'=>$nativeRoute?(count($nativeVideos)>1?'Back to episodes':'Back to category'):'Back to title','image'=>$image,'genres'=>implode(',',array_map('intval',array_column((array)($details['genres']??[]),'id'))),
+        'runtimeSeconds'=>!$nativeRoute&&$type==='movie'?(int)round((gv_content_runtime($details['runtime']??null)??0)*60):0,
+        'releaseYear'=>!$nativeRoute&&$type==='movie'?gv_content_year($details['release_date']??null):0];
+}
+function gv_streams(PDO $db,string $key,string $type,string $imdb,int $tmdb,int $season,int $episode,bool $diagnose=false,int $nativeAddon=0,string $nativeType='',string $nativeId='',string $mediaTitle='',bool $bot=false,bool $fast=false,?callable $progress=null,int $preferredAddonId=0,array $expected=[]): array {
+    $out=[];$warnings=[];$seen=[];$candidates=[];$prepared=[];$requests=[];$providers=[];$addonType=$nativeAddon?$nativeType:($type==='tv'?'series':'movie');
     $quality=gv_get($db,'quality','auto');
     $rows=$db->query('SELECT a.*,m.body AS catalog_body,m.updated_at AS catalog_updated FROM addons a LEFT JOIN addon_catalog_info m ON m.addon_id=a.id WHERE a.enabled=1 ORDER BY a.sort_order,a.id')->fetchAll();
     $manifests=[];$metadata=[];$pending=[];$configHints=[];$sessions=[];$manifestCookies=[];$manifestMode=[];$streamSessions=[];$infos=[];
@@ -1135,8 +1485,8 @@ function gv_streams(PDO $db,string $key,string $type,string $imdb,int $tmdb,int 
                 throw new GvError('Unable to initialize the add-on HTTP session.');
             }
             $sessions[$index]=$share;
-            if($profileReady&&$profileFresh&&!$sessionRequired&&!$nativeAddon){
-                $metadata[$index]=$prefixes;
+            if($profileFresh&&!$sessionRequired&&($nativeAddon?$fast:$profileReady)){
+                $metadata[$index]=$nativeAddon?['*']:$prefixes;
                 $configHints[$index]=!empty($info['configurable'])||!empty($info['configurationRequired']);
                 $manifestCookies[$index]=0;$manifestMode[$index]='cached capability profile';
                 continue;
@@ -1179,6 +1529,16 @@ function gv_streams(PDO $db,string $key,string $type,string $imdb,int $tmdb,int 
         return $ids;
     };
     $preferences=[];
+    if($progress&&$preferredAddonId&&!$nativeAddon){
+        // A last-working provider is a scheduling hint only. Keep the original
+        // ranking, all other providers, and every existing validation step.
+        foreach($rows as $index=>$row){
+            if((int)$row['id']!==$preferredAddonId)continue;
+            if(isset($pending[$index]))$pending=[$index=>$pending[$index]]+$pending;
+            if(isset($metadata[$index]))$metadata=[$index=>$metadata[$index]]+$metadata;
+            break;
+        }
+    }
     if($bot){
         // A completed manifest can enqueue its stream immediately, even while
         // other manifests are loading. Each provider retains its own cookie jar.
@@ -1207,7 +1567,7 @@ function gv_streams(PDO $db,string $key,string $type,string $imdb,int $tmdb,int 
             $name=$rows[$index]['name'];$local=[];
             if($error!==null)$warnings[]=$name.': '.$error;
             else{
-                [$local,$summary]=gv_candidates_from_stream_response($data,$name,$name,$index,$quality);
+                [$local,$summary]=gv_candidates_from_stream_response($data,$name,$name,$index,$quality,$expected);
                 $warnings[]=$summary;
             }
             $cookies=gv_media_shared_cookies($sessions[$index]);
@@ -1222,6 +1582,7 @@ function gv_streams(PDO $db,string $key,string $type,string $imdb,int $tmdb,int 
                     gv_public_ip($candidate['host']);
                     $ticket=gv_media_ticket($candidate['url'],$candidate['mime'],$candidate['proxyHeaders'],$cookies,time()+14400,$key,true,$mediaTitle);
                     $candidate['externalUrl']=gv_media_url($ticket,true,$mediaTitle);
+                    $candidate['downloadUrl']=gv_media_url($ticket).'&download=1';
                 }catch(Throwable $e){continue;}
                 $candidate['externalError']='';$candidate['directAllowed']=false;
                 $candidate['playbackUrl']=$candidate['externalUrl'];
@@ -1233,6 +1594,79 @@ function gv_streams(PDO $db,string $key,string $type,string $imdb,int $tmdb,int 
             if($out)break;
             $queueStream($index);
         }
+    }elseif($fast||$progress){
+        // Browser watch only: start each provider's stream as soon as its own
+        // manifest is available. Keep ranking and fallback IDs, but do not
+        // hold playback behind unrelated slow providers after a viable result.
+        $jobs=new SplQueue();$remaining=[];$kinds=[];$fallbackUsed=[];$videoIds=[];$settle=null;
+        $queueStream=static function(int $index)use($jobs,&$remaining,&$kinds,&$videoIds,$manifests,$nativeAddon,$addonType,$season,$episode): void {
+            if(empty($remaining[$index]))return;
+            $kind=array_key_first($remaining[$index]);$id=$remaining[$index][$kind];
+            unset($remaining[$index][$kind]);$kinds[$index]=$kind;
+            $id=$nativeAddon?str_replace('%3A',':',rawurlencode($id)):$id.($addonType==='series'?':'.$season.':'.$episode:'');
+            $videoIds[$index]=$id;
+            $base=substr($manifests[$index],0,-strlen('/manifest.json'));
+            $jobs->unshift([$index,$base.'/stream/'.$addonType.'/'.$id.'.json',GV_STREAM_TIMEOUT]);
+        };
+        foreach($pending as $index=>$url)$jobs->enqueue([$index,$url,15]);
+        foreach(array_reverse($metadata,true) as $index=>$prefixes){$remaining[$index]=$identities($index,$prefixes);$queueStream($index);}
+        $stop=static function()use(&$settle,$progress):bool{return $progress?connection_aborted()!==0:($settle!==null&&microtime(true)>=$settle);};
+        foreach(gv_stream_batch([],GV_STREAM_TIMEOUT,$diagnose,$sessions,$jobs,$stop) as $response){
+            [$index,$data,$error]=$response;
+            if(!isset($kinds[$index])){
+                $acceptManifest($response);
+                if(isset($metadata[$index])){$remaining[$index]=$identities($index,$metadata[$index]);$queueStream($index);}
+                continue;
+            }
+            $kind=$kinds[$index];$name=$rows[$index]['name'];
+            $diagnostic=$name.' ('.strtoupper($kind).(!empty($fallbackUsed[$index])?' fallback':'').')';
+            if($diagnose)$diagnostic.=' GET /stream/'.$addonType.'/'.$videoIds[$index].'.json ('.($manifestMode[$index]??'manifest profile unavailable').')';
+            $local=[];
+            if($error!==null){
+                if($diagnose&&str_starts_with($error,'Provider returned HTTP 400.')&&!empty($configHints[$index]))$error.=' Check the provider-issued configured manifest URL.';
+                $warnings[]=$diagnostic.': '.$error;
+            }else{
+                [$local,$summary]=gv_candidates_from_stream_response($data,$name,$diagnostic,$index,$quality,$expected);$warnings[]=$summary;
+                foreach(array_slice($local,0,80) as $candidate)$candidates[]=$candidate;
+                if($local)$preferences[$index]=$kind;
+            }
+            if($progress&&$local){
+                $batch=[];$sent=0;$cookies=gv_media_shared_cookies($sessions[$index]);
+                foreach(array_slice($local,0,80) as $candidate){
+                    $digest=hash('sha256',$candidate['url']);
+                    if(isset($prepared[$digest])){
+                        if(($prepared[$digest]['matchStatus']??'native')==='unverified'&&$candidate['matchStatus']==='matched'){
+                            $prepared[$digest]['matchStatus']='matched';
+                            $prepared[$digest]['early']=str_contains($prepared[$digest]['language'],'English')&&gv_bot_supported($prepared[$digest]);
+                            $progress([$prepared[$digest]]);
+                        }
+                        continue;
+                    }
+                    $ready=gv_browser_candidate($candidate,$cookies,$key,$mediaTitle,$warnings);
+                    if(!$ready)continue;
+                    $ready['early']=$candidate['matchStatus']!=='unverified'&&str_contains($candidate['language'],'English')&&gv_bot_supported($candidate);
+                    $ready['providerId']=(int)$rows[$index]['id'];
+                    $prepared[$digest]=$ready;$sent++;
+                    if($ready['early'])$progress([$ready]);else $batch[]=$ready;
+                    // Emit only a handful of the highest-ranked responses per
+                    // provider; the final event includes the remaining list.
+                    if($sent>=4)break;
+                }
+                if($batch)$progress($batch);
+            }
+            if(!$progress&&$settle===null)foreach($local as $candidate){
+                // Only shorten the search for an English, HLS/MP4/TS-compatible
+                // candidate that passes the existing host/ticket validation.
+                if(!str_contains($candidate['language'],'English')||!gv_bot_supported($candidate))continue;
+                try{
+                    gv_public_ip($candidate['host']);
+                    gv_media_ticket($candidate['url'],$candidate['mime'],$candidate['proxyHeaders'],gv_media_shared_cookies($sessions[$index]),time()+14400,$key,true,$mediaTitle);
+                    $settle=microtime(true)+3.0;break;
+                }catch(Throwable $e){continue;}
+            }
+            if(!$local&&!empty($remaining[$index])){$fallbackUsed[$index]=true;$queueStream($index);}
+        }
+        if($settle!==null&&$stop())$warnings[]='Quick playback search completed.';
     }else{
         foreach(gv_stream_batch($pending,15,$diagnose,$sessions) as $response)$acceptManifest($response);
         $alternates=[];
@@ -1262,7 +1696,7 @@ function gv_streams(PDO $db,string $key,string $type,string $imdb,int $tmdb,int 
                 $warnings[]=$diagnostic.': '.$error;
                 $local=[];
             }else{
-                [$local,$summary]=gv_candidates_from_stream_response($data,$name,$diagnostic,$providerOrder,$quality);
+                [$local,$summary]=gv_candidates_from_stream_response($data,$name,$diagnostic,$providerOrder,$quality,$expected);
                 $warnings[]=$summary;
                 foreach(array_slice($local,0,80) as $candidate)$candidates[]=$candidate;
                 if($local)$preferences[$providerOrder]=$kind;
@@ -1285,7 +1719,7 @@ function gv_streams(PDO $db,string $key,string $type,string $imdb,int $tmdb,int 
                 if($diagnose&&str_starts_with($error,'Provider returned HTTP 400.')&&!empty($configHints[$providerOrder]))$error.=' This add-on supports configuration; check that its provider-issued configured manifest URL is saved.';
                 $warnings[]=$diagnostic.': '.$error;continue;
             }
-            [$local,$summary]=gv_candidates_from_stream_response($data,$name,$diagnostic,$providerOrder,$quality);
+            [$local,$summary]=gv_candidates_from_stream_response($data,$name,$diagnostic,$providerOrder,$quality,$expected);
             $warnings[]=$summary;
             foreach(array_slice($local,0,80) as $candidate)$candidates[]=$candidate;
             if($local)$preferences[$providerOrder]=$kind;
@@ -1310,20 +1744,10 @@ function gv_streams(PDO $db,string $key,string $type,string $imdb,int $tmdb,int 
     usort($candidates,static fn($a,$b)=>gv_stream_order($a,$b,$quality));
     foreach($candidates as $candidate){
         $digest=hash('sha256',$candidate['url']);if(isset($seen[$digest]))continue;
-        try{gv_public_ip($candidate['host']);}catch(GvError $e){$warnings[]=$candidate['provider'].': Media host validation failed: '.$e->getMessage();continue;}
-        $seen[$digest]=true;$candidate['playbackUrl']=$candidate['url'];$candidate['directAllowed']=empty($candidate['proxyHeaders']['present'])&&empty($providerCookies[$candidate['providerOrder']]??[]);
-        if(gv_media_gateway_needed($candidate)){
-            try{
-                $ticket=gv_media_ticket($candidate['url'],$candidate['mime']??'',$candidate['proxyHeaders']??['request'=>[],'response'=>[]],$providerCookies[$candidate['providerOrder']]??[],time()+28800,$key);
-                $candidate['playbackUrl']=gv_media_url($ticket);
-            }catch(Throwable $e){/* Keep the original direct URL as a last-resort browser attempt. */}
-        }
-        $candidate['externalUrl']='';$candidate['externalError']='';
-        try{
-            $externalTicket=gv_media_ticket($candidate['url'],$candidate['mime']??'',$candidate['proxyHeaders']??[], $providerCookies[$candidate['providerOrder']]??[],time()+14400,$key,true,$mediaTitle);
-            $candidate['externalUrl']=gv_media_url($externalTicket,true,$mediaTitle);
-        }catch(Throwable $e){$candidate['externalError']=$e instanceof GvError?$e->getMessage():'Unable to create protected playback ticket.';}
-        unset($candidate['host'],$candidate['proxyHeaders']);
+        $ready=$prepared[$digest]??gv_browser_candidate($candidate,$providerCookies[$candidate['providerOrder']]??[],$key,$mediaTitle,$warnings);
+        if($ready&&$candidate['matchStatus']==='matched')$ready['matchStatus']='matched';
+        if(!$ready)continue;$seen[$digest]=true;$candidate=$ready;
+        $candidate['providerId']=(int)($rows[$candidate['providerOrder']]['id']??0);
         $out[]=$candidate;if(count($out)>=80)break;
     }
     return [$out,$warnings];
@@ -1359,6 +1783,211 @@ function gv_index_native(PDO $db,int $aid,string $type,string $id,array $meta,st
     if(!$videos&&$type!=='series'&&$type!=='tv')gv_index_item($db,['addon'=>$aid,'type'=>$type,'id'=>$id],$title,$group,$poster);
     foreach($videos as $v)if(is_array($v)&&!empty($v['id'])&&empty($v['adult'])&&empty($v['isAdult']))gv_index_item($db,['addon'=>$aid,'type'=>$type,'id'=>$v['id']],$title.' - '.($v['title']??$v['name']??$v['id']),$group,$poster);
 }
+// Full catalog synchronization. Admin-driven, resumable, no cron or daemon.
+function gv_sync_enqueue(PDO $db,int $aid,string $kind,array $payload): void {
+    $json=json_encode($payload,JSON_THROW_ON_ERROR|JSON_INVALID_UTF8_SUBSTITUTE);
+    $identity=hash('sha256',$aid.'|'.$kind.'|'.$json);
+    $db->prepare("INSERT OR IGNORE INTO vod_sync_jobs(identity,addon_id,kind,payload,state) VALUES(?,?,?,?,'pending')")->execute([$identity,$aid,$kind,$json]);
+}
+function gv_sync_status(PDO $db): array {
+    $counts=['pending'=>0,'done'=>0,'failed'=>0,'limited'=>0];
+    foreach($db->query('SELECT state,COUNT(*) AS n FROM vod_sync_jobs GROUP BY state') as $row)$counts[$row['state']]=(int)$row['n'];
+    $total=array_sum($counts);
+    $index=(int)$db->query('SELECT COUNT(*) FROM vod_export_index i WHERE i.addon_id=0 OR EXISTS (SELECT 1 FROM addons a WHERE a.id=i.addon_id AND a.enabled=1)')->fetchColumn();
+    $start=(int)gv_get($db,'vod_sync_started','0');
+    $finish=(int)gv_get($db,'vod_sync_finished','0');
+    $interval=(int)gv_get($db,'vod_sync_interval','21600');
+    return ['state'=>gv_get($db,'vod_sync_state','idle'),'auto'=>gv_get($db,'vod_sync_auto','0')==='1','interval'=>$interval,'started'=>$start,'finished'=>$finish,'next'=>$finish?$finish+$interval:0,'total'=>$total,'pending'=>$counts['pending'],'done'=>$counts['done'],'failed'=>$counts['failed'],'limited'=>$counts['limited'],'indexed'=>$index,'recent'=>$db->query("SELECT j.kind,j.state,j.detail,COALESCE(a.name,'Removed add-on') AS addon FROM vod_sync_jobs j LEFT JOIN addons a ON a.id=j.addon_id WHERE j.state IN ('failed','limited') ORDER BY j.id DESC LIMIT 8")->fetchAll()];
+}
+function gv_sync_start(PDO $db): void {
+    $db->beginTransaction();
+    try{
+        $db->exec('DELETE FROM vod_sync_jobs');
+        foreach($db->query('SELECT id FROM addons WHERE enabled=1 ORDER BY sort_order,id')->fetchAll() as $a)gv_sync_enqueue($db,(int)$a['id'],'manifest',[]);
+        gv_set($db,'vod_sync_state','running');
+        gv_set($db,'vod_sync_started',(string)time());
+        $db->commit();
+    }catch(Throwable $e){if($db->inTransaction())$db->rollBack();throw $e;}
+}
+// Enumerate finite required filters; include optional finite filters individually
+// to discover catalogs which expose additional items through category options.
+function gv_sync_variants(array $d): array {
+    $required=[[]];$optional=[];$limited=false;
+    foreach($d['extras']??[] as $e){
+        $name=$e['name'];if($name==='skip')continue;
+        $options=$e['options']??[];
+        if(!empty($e['required'])){
+            if(!$options)return [[],true];
+            $next=[];
+            foreach($required as $base)foreach($options as $v){
+                if(count($next)>=250){$limited=true;break 2;}
+                $next[]=$base+[$name=>(string)$v];
+            }
+            $required=$next;
+        }elseif($name!=='search'&&$options)$optional[$name]=$options;
+    }
+    $all=$required;
+    foreach($required as $base)foreach($optional as $name=>$options)foreach($options as $v){
+        if(count($all)>=250){$limited=true;break 3;}
+        $all[]=$base+[$name=>(string)$v];
+    }
+    foreach($all as &$v)ksort($v);unset($v);
+    return [$all,$limited];
+}
+function gv_sync_index_item(PDO $db,array $target,string $title,string $group,string $poster=''): void {
+    $json=json_encode($target,JSON_THROW_ON_ERROR|JSON_INVALID_UTF8_SUBSTITUTE);
+    $db->prepare('INSERT INTO vod_export_index VALUES(?,?,?,?,?,?,?) ON CONFLICT(identity) DO UPDATE SET title=excluded.title,category=excluded.category,poster=excluded.poster,updated=excluded.updated')->execute([hash('sha256',$json),$json,$title,$group,$poster,(int)$target['addon'],time()]);
+}
+function gv_sync_index_videos(PDO $db,int $aid,string $type,string $id,array $meta,string $title,string $group,string $poster): int {
+    if(!empty($meta['adult'])||!empty($meta['isAdult']))return 0;
+    $videos=is_array($meta['videos']??null)?$meta['videos']:[];
+    if(!$videos&&$type!=='series'&&$type!=='tv'){
+        gv_sync_index_item($db,['addon'=>$aid,'type'=>$type,'id'=>$id],$title,$group,$poster);return 1;
+    }
+    $count=0;
+    foreach($videos as $v){
+        if(!is_array($v)||!empty($v['adult'])||!empty($v['isAdult']))continue;
+        $vid=gv_scalar($v['id']??'',512);if($vid==='')continue;
+        $label=gv_text($v['title']??$v['name']??$vid,220);
+        if(isset($v['season'],$v['episode'])&&is_numeric($v['season'])&&is_numeric($v['episode']))$label=sprintf('S%02dE%02d - ',(int)$v['season'],(int)$v['episode']).$label;
+        gv_sync_index_item($db,['addon'=>$aid,'type'=>$type,'id'=>$vid],$title.' - '.$label,$group,$poster);$count++;
+    }
+    return $count;
+}
+function gv_sync_job(PDO $db,string $key,array $job): array {
+    $aid=(int)$job['addon_id'];
+    $q=$db->prepare('SELECT * FROM addons WHERE id=? AND enabled=1');$q->execute([$aid]);$a=$q->fetch();$q->closeCursor();
+    if(!$a)return ['limited','Add-on removed or disabled during synchronization.'];
+    $p=json_decode($job['payload'],true,512,JSON_THROW_ON_ERROR);
+    $manifest=gv_manifest_url(gv_open($a['manifest_enc'],$key));
+    $base=substr($manifest,0,-strlen('/manifest.json'));
+    if($job['kind']==='manifest'){
+        $data=gv_http_json($manifest,[],12,null);$info=gv_manifest_catalog_info($data);
+        $db->beginTransaction();
+        try{
+            // Preserve stream capability/session fields already discovered by playback.
+            $q=$db->prepare('SELECT body FROM addon_catalog_info WHERE addon_id=?');$q->execute([$aid]);$old=json_decode((string)$q->fetchColumn(),true);$q->closeCursor();
+            if(is_array($old))foreach(['preferredStreamId','playbackManifestCheckedAt','manifestSessionRequired'] as $field)if(array_key_exists($field,$old))$info[$field]=$old[$field];
+            gv_store_catalog_info($db,$aid,$info);
+            $n=0;$limited=false;$skipped=0;
+            foreach($info['catalogs'] as $d){
+                [$variants,$partial]=gv_sync_variants($d);$limited=$limited||$partial;if(!$variants)$skipped++;
+                $canSkip=in_array('skip',array_column($d['extras'],'name'),true);
+                $skipRequired=false;foreach($d['extras'] as $x)if($x['name']==='skip'&&!empty($x['required']))$skipRequired=true;
+                foreach($variants as $extra){
+                    if($n>=10000){$limited=true;break 2;}
+                    gv_sync_enqueue($db,$aid,'catalog',['catalog'=>$d['id'],'name'=>$d['name'],'type'=>$d['type'],'extra'=>$extra,'canSkip'=>$canSkip,'skipRequired'=>$skipRequired,'skip'=>0,'previous'=>'']);$n++;
+                }
+            }
+            $db->commit();
+            if(!$n)return ['limited','No enumerable supported catalogs exposed by this add-on.'];
+            return $limited?['limited','Some filter combinations require manual input or exceed the safety limit.']:['done',''];
+        }catch(Throwable $e){if($db->inTransaction())$db->rollBack();throw $e;}
+    }
+    if($job['kind']==='catalog'){
+        $extra=$p['extra'];$skip=(int)$p['skip'];
+        if($skip>0||$p['skipRequired'])$extra['skip']=(string)$skip;
+        $suffix=$extra?'/'.http_build_query($extra,'','&',PHP_QUERY_RFC3986):'';
+        $data=gv_http_json($base.'/catalog/'.rawurlencode($p['type']).'/'.rawurlencode($p['catalog']).$suffix.'.json',[],12,null);
+        if(!is_array($data['metas']??null))throw new GvError('Unexpected provider response.');
+        $metas=$data['metas'];$count=count($metas);
+        if(!$count)return ['done',''];
+        $ids=[];foreach($metas as $m)if(is_array($m)&&is_string($m['id']??null))$ids[]=$m['id'];sort($ids,SORT_STRING);
+        $fingerprint=hash('sha256',json_encode($ids,JSON_THROW_ON_ERROR|JSON_INVALID_UTF8_SUBSTITUTE));
+        if($skip>0&&$fingerprint===$p['previous'])return ['limited','Provider repeated the previous catalog page; stopped pagination.'];
+        $tiles=[];
+        foreach($metas as $m){
+            if(!is_array($m)||!empty($m['adult'])||!empty($m['isAdult']))continue;
+            if(is_string($m['type']??null)&&$m['type']!==$p['type']&&!($p['type']==='series'&&$m['type']==='tv'))continue;
+            $id=gv_scalar($m['id']??'',512);if($id==='')continue;
+            $tiles[$id]=['title'=>gv_text($m['name']??$m['title']??$id,220),'poster'=>gv_catalog_poster($m['poster']??''),'videos'=>is_array($m['videos']??null)?$m['videos']:[]];
+        }
+        $group=$a['name'].' - '.$p['name'];
+        $db->beginTransaction();
+        try{
+            foreach($tiles as $id=>$tile){
+                $id=(string)$id;
+                if(in_array($p['type'],['series','tv'],true)){
+                    // Job identity contains only the title ID/type, deduplicating
+                    // a series found in multiple catalogs and filter variants.
+                    if($tile['videos'])gv_sync_index_videos($db,$aid,$p['type'],$id,['videos'=>$tile['videos']],$tile['title'],$group,$tile['poster']);
+                    gv_sync_enqueue($db,$aid,'meta',['type'=>$p['type'],'id'=>$id]);
+                }else gv_sync_index_videos($db,$aid,$p['type'],$id,['videos'=>$tile['videos']],$tile['title'],$group,$tile['poster']);
+            }
+            $next=$skip+$count;
+            if($p['canSkip']&&$next<=50000){$p['skip']=$next;$p['previous']=$fingerprint;gv_sync_enqueue($db,$aid,'catalog',$p);}
+            $db->commit();
+            if($p['canSkip']&&$next>50000)return ['limited','Catalog pagination reached the existing 50,000-offset safety limit.'];
+            return ['done',''];
+        }catch(Throwable $e){if($db->inTransaction())$db->rollBack();throw $e;}
+    }
+    if($job['kind']==='meta'){
+        $data=gv_http_json($base.'/meta/'.rawurlencode($p['type']).'/'.rawurlencode($p['id']).'.json',[],12,null);
+        if(!is_array($data['meta']??null)||!$data['meta'])throw new GvError('Unexpected provider response.');
+        $m=$data['meta'];
+        $poster=gv_catalog_poster($m['poster']??'');
+        $title=gv_text($m['name']??$m['title']??$p['id'],220);
+        $db->beginTransaction();
+        try{
+            $n=gv_sync_index_videos($db,$aid,$p['type'],$p['id'],$m,$title,$a['name'],$poster);
+            $db->commit();
+            return $n||!empty($m['adult'])||!empty($m['isAdult'])?['done','']:['limited','Series metadata did not expose individual episode IDs.'];
+        }catch(Throwable $e){if($db->inTransaction())$db->rollBack();throw $e;}
+    }
+    return ['failed','Unknown synchronization job.'];
+}
+function gv_sync_tick(PDO $db,string $key): void {
+    $s=gv_sync_status($db);
+    if($s['state']!=='running'){
+        if($s['state']!=='paused'&&$s['auto']&&(!$s['finished']||time()>=$s['next']))gv_sync_start($db);
+        else return;
+    }
+    $q=$db->prepare("SELECT * FROM vod_sync_jobs WHERE state='pending' AND ready_at<=? ORDER BY CASE kind WHEN 'manifest' THEN 0 WHEN 'catalog' THEN 1 ELSE 2 END,id LIMIT 1");$q->execute([time()]);$job=$q->fetch();$q->closeCursor();
+    if($job){
+        try{
+            [$state,$detail]=gv_sync_job($db,$key,$job);
+            $db->prepare('UPDATE vod_sync_jobs SET state=?,detail=? WHERE id=?')->execute([$state,$detail,(int)$job['id']]);
+        }catch(Throwable $e){
+            if($db->inTransaction())$db->rollBack();
+            $ref=gv_catalog_diagnostic($db,$e,(int)$job['addon_id'],'sync:'.$job['identity']);
+            $attempt=(int)$job['attempts']+1;
+            $db->prepare('UPDATE vod_sync_jobs SET state=?,attempts=?,ready_at=?,detail=? WHERE id=?')->execute([$attempt>=3?'failed':'pending',$attempt,time()+min(60,5*$attempt),'Provider/index failure. Diagnostic: '.$ref,(int)$job['id']]);
+        }
+    }
+    if(!(int)$db->query("SELECT COUNT(*) FROM vod_sync_jobs WHERE state='pending'")->fetchColumn()){
+        gv_set($db,'vod_sync_finished',(string)time());gv_set($db,'vod_sync_state','complete');
+    }
+}
+function gv_sync_api(PDO $db,string $key,string $dbPath,bool $admin,bool $installed): never {
+    header('Content-Type: application/json; charset=utf-8');
+    $lock=null;
+    try{
+        gv_secure_admin();gv_check_csrf();
+        if(!$installed||!$admin||!defined('GV_ADMIN_ENTRY'))throw new GvError('Administrator sign-in required.');
+        $cmd=gv_scalar($_POST['command']??'',20);
+        if(!in_array($cmd,['status','start','pause','configure','tick'],true))throw new GvError('Invalid synchronization command.');
+        session_write_close();
+        $lock=fopen($dbPath.'.sync.lock','c');
+        if(!$lock)throw new GvError('Unable to open synchronization lock.');
+        if(!flock($lock,LOCK_EX|LOCK_NB)){echo json_encode(['ok'=>true,'busy'=>true,'status'=>gv_sync_status($db)],JSON_THROW_ON_ERROR);exit;}
+        if($cmd==='start'){
+            $state=gv_get($db,'vod_sync_state','idle');
+            if($state==='paused')gv_set($db,'vod_sync_state','running');
+            elseif($state!=='running')gv_sync_start($db);
+        }elseif($cmd==='pause')gv_set($db,'vod_sync_state','paused');
+        elseif($cmd==='configure'){
+            $interval=gv_int($_POST['interval']??'',3600,86400,21600);
+            gv_set($db,'vod_sync_auto',($_POST['auto']??'')==='1'?'1':'0');
+            gv_set($db,'vod_sync_interval',(string)$interval);
+        }elseif($cmd==='tick')gv_sync_tick($db,$key);
+        echo json_encode(['ok'=>true,'status'=>gv_sync_status($db)],JSON_THROW_ON_ERROR|JSON_INVALID_UTF8_SUBSTITUTE);
+    }catch(Throwable $e){
+        http_response_code($admin?400:403);
+        echo json_encode(['ok'=>false,'error'=>$e instanceof GvError?$e->getMessage():'Synchronization request failed. Check the server logs.'],JSON_INVALID_UTF8_SUBSTITUTE);
+    }finally{if(is_resource($lock)){flock($lock,LOCK_UN);fclose($lock);}}
+    exit;
+}
+
 function gv_export_m3u(PDO $db,string $key): never {
     session_write_close();
     $clean=static fn($v)=>str_replace(["\r","\n",'"'],[' ',' ',"'"],$v);
@@ -1385,7 +2014,7 @@ function gv_export_resolve(PDO $db,string $key): never {
         $t=json_decode(gv_open($raw,$key),true,512,JSON_THROW_ON_ERROR);
         if(!is_array($t))throw new GvError('Invalid playlist link.');
         if(!empty($t['addon'])){[$streams]=gv_streams($db,$key,'movie','',0,1,1,false,(int)$t['addon'],$t['type'],$t['id'],(string)($t['title']??''));}
-        else{$type=$t['type'];if(!in_array($type,['movie','tv'],true))throw new GvError('Invalid media type.');$id=(int)$t['id'];$d=gv_tmdb($db,$key,'/'.$type.'/'.$id,['append_to_response'=>'external_ids']);if(!empty($d['adult']))throw new GvError('Unavailable title.');$imdb=gv_imdb($db,$key,$type,$id,$d);[$streams]=gv_streams($db,$key,$type,$imdb,$id,(int)($t['season']??1),(int)($t['episode']??1),false,0,'','',(string)($t['title']??gv_title($d)));}
+        else{$type=$t['type'];if(!in_array($type,['movie','tv'],true))throw new GvError('Invalid media type.');$id=(int)$t['id'];$d=gv_tmdb($db,$key,'/'.$type.'/'.$id,['append_to_response'=>'external_ids']);if(!empty($d['adult']))throw new GvError('Unavailable title.');$imdb=gv_imdb($db,$key,$type,$id,$d);$sNum=(int)($t['season']??1);$eNum=(int)($t['episode']??1);[$streams]=gv_streams($db,$key,$type,$imdb,$id,$sNum,$eNum,false,0,'','',(string)($t['title']??gv_title($d)),false,false,null,0,gv_content_expected($d,$type,$id,$imdb,$sNum,$eNum));}
         foreach($streams as $s)if(!empty($s['externalUrl'])){parse_str(parse_url($s['externalUrl'],PHP_URL_QUERY),$q);$_GET['ticket']=$q['ticket'];gv_media_serve($key);}
         gv_media_fail(404,'No compatible stream currently available.');
     }catch(Throwable $e){gv_media_fail(502,'Playlist media resolution failed.');}
@@ -1441,6 +2070,8 @@ if(!defined('GV_ADMIN_ENTRY')&&(defined('GV_STREAM_ENTRY')||($_GET['view']??'')=
     }
     gv_media_serve($key);
 }
+
+if(($_SERVER['REQUEST_METHOD']??'GET')==='POST'&&($_POST['action']??'')==='vod_sync')gv_sync_api($db,$key,$dbPath,$admin,$installed);
 
 if(($_SERVER['REQUEST_METHOD']??'GET')==='POST'){
     try{
@@ -1549,6 +2180,25 @@ if(!$installed&&!defined('GV_ADMIN_ENTRY')){
     echo '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Setup pending</title><h1>Site setup pending</h1><p>The administrator has not completed setup yet.</p></html>';
     exit;
 }
+if($installed&&!defined('GV_ADMIN_ENTRY')&&($_GET['view']??'')==='addon_feed'){
+    if(session_status()===PHP_SESSION_ACTIVE)session_write_close();
+    header('Content-Type: application/json; charset=utf-8');
+    try{
+        gv_rate($db,'addon-feed',120,60);
+        $aid=gv_int($_GET['addon']??0,1,2147483647,0);
+        $ck=gv_scalar($_GET['catalog']??'',32);
+        $selected=gv_catalog_selected(gv_catalog_groups($db,$key,false),$aid,$ck);
+        if(!$selected)throw new GvError('Catalog unavailable.');
+        [$a,$c]=$selected;[$filters,$missing]=gv_catalog_extras($c,[],0);
+        if($missing){echo json_encode(['required'=>true]);exit;}
+        $result=gv_catalog_items($db,$key,$a,$c,$filters);
+        $tiles=[];foreach(array_slice($result['tiles'],0,24) as $t){
+            $tiles[]=['title'=>$t['title'],'poster'=>$t['poster'],'year'=>$t['year'],'url'=>gv_url(gv_native_target($aid,$t['native_type']??$c['type'],$t['id'],$ck,$filters))];
+        }
+        echo json_encode(['tiles'=>$tiles],JSON_INVALID_UTF8_SUBSTITUTE|JSON_THROW_ON_ERROR);
+    }catch(Throwable $e){http_response_code(502);echo json_encode(['error'=>'Catalog temporarily unavailable.']);}
+    exit;
+}
 // Supplemental rows load after the initial page. Only public catalog metadata is returned.
 if($installed&&!defined('GV_ADMIN_ENTRY')&&($_GET['view']??'')==='home_feed'){
     if(session_status()===PHP_SESSION_ACTIVE)session_write_close();
@@ -1569,6 +2219,23 @@ if($installed&&!defined('GV_ADMIN_ENTRY')&&($_GET['view']??'')==='home_feed'){
                     if($img!==''&&($logo['aspect_ratio']??0)>1.35){$result['logo']=$img;break;}
                 }
             }
+        }elseif($kind==='watch_recommendations'){
+            $mid=gv_int($_GET['id']??0,1,2147483647,0);$mt=($_GET['type']??'')==='tv'?'tv':'movie';
+            if(!$mid)throw new GvError('Missing title.');
+            $heading='Recommended';$items=[];$seen=[$mid=>true];
+            foreach(['/'.$mt.'/'.$mid.'/recommendations','/'.$mt.'/popular'] as $i=>$path){
+                try{$feed=gv_tmdb($db,$key,$path,['page'=>1],$i?1800:3600);}catch(Throwable $e){continue;}
+                foreach($feed['results']??[] as $entry){
+                    if(!is_array($entry)||!empty($entry['adult'])||(isset($entry['media_type'])&&$entry['media_type']!==$mt))continue;
+                    $rid=gv_int($entry['id']??0,1,2147483647,0);if(!$rid||isset($seen[$rid]))continue;$seen[$rid]=true;
+                    $art=gv_image($entry['backdrop_path']??null,'w500');$poster=$art==='';
+                    if($poster)$art=gv_image($entry['poster_path']??null,'w342');
+                    $items[]=['title'=>gv_title($entry),'year'=>gv_year($entry),'image'=>$art,'poster'=>$poster,'url'=>gv_url(['view'=>'title','type'=>$mt,'id'=>$rid])];
+                    if(count($items)>=10)break;
+                }
+                if($items){if($i)$heading=$mt==='tv'?'More series':'More movies';break;}
+            }
+            $result=['heading'=>$heading,'items'=>$items,'type'=>$mt];
         }elseif($kind==='trending'){
             $feed=gv_tmdb($db,$key,'/trending/all/week',['page'=>1],3600);
             foreach($feed['results']??[] as $entry){
@@ -1581,17 +2248,36 @@ if($installed&&!defined('GV_ADMIN_ENTRY')&&($_GET['view']??'')==='home_feed'){
     echo json_encode($result,JSON_INVALID_UTF8_SUBSTITUTE|JSON_UNESCAPED_SLASHES);exit;
 }
 if(!$installed)$view='admin';
+$browserWatch=$view==='watch'&&!gv_android_bot();
+$sourceRequest=$browserWatch&&($_GET['gc_sources']??'')==='1';
+// The ordinary web player opens immediately. The existing synchronous
+// route remains available for legacy/embedded clients and automatic recovery.
+$fullSearch=$browserWatch&&($_GET['full_search']??'')==='1';
+$asyncMode=$_GET['gc_async']??'';
+$watchShell=$browserWatch&&!$sourceRequest&&!$fullSearch&&$asyncMode!=='0'&&(!$playerOnly||$asyncMode==='1');
+$preferredAddonId=$sourceRequest?gv_int($_GET['gc_provider']??0,0,2147483647,0):0;
+$fastWatch=$browserWatch&&!$fullSearch;
+$metadataPending=false;
+if($sourceRequest){
+    header('Content-Type: application/x-ndjson; charset=utf-8');
+    header('X-Accel-Buffering: no');
+    header('Cache-Control: no-store, private');
+    @ini_set('zlib.output_compression','0');
+    while(ob_get_level()>0){if(!@ob_end_flush())break;}
+    if(session_status()===PHP_SESSION_ACTIVE)session_write_close();
+    gv_watch_emit(['event'=>'start']);
+}
 $site=gv_get($db,'site_name','GameChanger OTT');
 if(in_array(strtolower(trim($site)),['vod studio','gamechanger vod studio','gamechanger ott'],true))$site='GameChanger OTT';
 $type=($_GET['type']??'')==='tv'?'tv':'movie';
 $id=gv_int($_GET['id']??0,1,2147483647,0);
 $page=gv_int($_GET['page']??1,1,500,1);
 $q=gv_scalar($_GET['q']??'',140);
-$season=gv_int($_GET['season']??1,0,999,1);
-$episode=gv_int($_GET['episode']??1,1,9999,1);
+$season=$type==='tv'?gv_int($_GET['season']??1,0,999,1):1;
+$episode=$type==='tv'?gv_int($_GET['episode']??1,1,9999,1):1;
 $isHome=$view==='catalog'&&$q===''&&!isset($_GET['type'])&&$page===1;
 $multiSearch=$view==='catalog'&&$q!==''&&!isset($_GET['type']);
-$error='';$details=[];$catalog=[];$homeSeries=[];$homeSeriesError='';$recommendations=[];$recommendationHeading='Recommended';$seasons=[];$episodes=[];$streams=[];$warnings=[];$selectedEpisode=[];$totalPages=1;$configured=gv_get($db,'tmdb_key')!=='';
+$error='';$details=[];$catalog=[];$homeSeries=[];$homeSeriesError='';$recommendations=[];$recommendationHeading='Recommended';$deferRecommendations=false;$seasons=[];$episodes=[];$streams=[];$warnings=[];$selectedEpisode=[];$totalPages=1;$configured=gv_get($db,'tmdb_key')!=='';
 // Windows PHP counts blocking network time toward max_execution_time.
 if($view==='watch'&&function_exists('set_time_limit'))@set_time_limit(110);
 $catalogGroups=[];$selectedCatalog=null;$catalogTiles=[];$catalogFilter=[];$catalogMissing=false;$catalogCanSkip=false;$catalogCount=0;
@@ -1600,7 +2286,7 @@ $catalogKey=gv_scalar($_GET['catalog']??'',32);
 $catalogSkip=gv_int($_GET['skip']??0,0,50000,0);
 $catalogStep=gv_int($_GET['step']??100,1,1000,100);
 $catalogKind=gv_scalar($_GET['kind']??'',20);
-if(!in_array($catalogKind,['movie','series'],true))$catalogKind='';
+if(!preg_match('/^[A-Za-z0-9_-]{0,20}$/D',$catalogKind))$catalogKind='';
 $addonQuery=gv_scalar($_GET['addon_q']??'',140);$addonResults=[];$addonErrors=[];
 $catalogSearch=gv_scalar($_GET['catalog_search']??'',140);
 $nativeType=gv_scalar($_GET['native_type']??($_GET['type']??''),64);
@@ -1610,13 +2296,14 @@ $nativeVideo=gv_scalar($_GET['video']??'',512);
 $nativeRoute=$catalogAddonId>0&&in_array($view,['addon_title','watch'],true);
 $nativeExtra=is_array($_GET['extra']??null)?$_GET['extra']:[];unset($nativeExtra['skip']);
 $nativeTarget=gv_native_target($catalogAddonId,$nativeType,$nativeMetaId,$catalogKey,$nativeExtra);
-$nativeBack=['view'=>'catalogs','addon'=>$catalogAddonId];$nativeRecommendations=[];
+$nativeBack=['view'=>'catalogs','addon'=>$catalogAddonId];$nativeRecommendations=[];$nativeCachedPoster='';
 $nativeVideos=[];
 if($nativeRoute){
     try{
         gv_rate($db,'browse',120,60);
         if(!preg_match('/^[A-Za-z0-9_-]{1,64}$/D',$nativeType)||$nativeMetaId===''||in_array($nativeMetaId,['.','..'],true))throw new GvError('Invalid add-on content identifier.');
-        $meta=gv_native_meta($db,$key,$catalogAddonId,$nativeType,$nativeMetaId);
+        $meta=gv_native_meta($db,$key,$catalogAddonId,$nativeType,$nativeMetaId,$watchShell);
+        if($watchShell&&!$meta)$metadataPending=true;
         $details=['title'=>gv_text($meta['name']??$meta['title']??$nativeMetaId,220),'overview'=>gv_text($meta['description']??'',1200)];
         foreach(is_array($meta['videos']??null)?$meta['videos']:[] as $video){
             if(!is_array($video)||!empty($video['adult'])||!empty($video['isAdult']))continue;
@@ -1630,17 +2317,19 @@ if($nativeRoute){
                 if($group&&$group[1]['type']===$nativeType){
                     [$a,$d]=$group;[$filters,$missing]=gv_catalog_extras($d,$nativeExtra,0);
                     $nativeBack=['view'=>'addon_catalog','addon'=>$catalogAddonId,'catalog'=>$catalogKey,'extra'=>$filters];
-                    if(!$missing){$result=gv_catalog_items($db,$key,$a,$d,$filters);foreach($result['tiles'] as $tile){if($tile['id']===$nativeMetaId){if(gv_title($details)===$nativeMetaId||gv_title($details)==='')$details['title']=$tile['title'];}elseif(count($nativeRecommendations)<18)$nativeRecommendations[]=$tile;}}
+                    if(!$missing){$result=gv_catalog_items($db,$key,$a,$d,$filters,$view==='watch');foreach($result['tiles'] as $tile){if($tile['id']===$nativeMetaId){$nativeCachedPoster=$tile['poster']??'';if(gv_title($details)===$nativeMetaId||gv_title($details)==='')$details['title']=$tile['title'];}elseif(count($nativeRecommendations)<18)$nativeRecommendations[]=$tile;}}
                 }
             }catch(Throwable $e){}
         }
         if($view==='watch'){
             if(!gv_https()&&!gv_local())throw new GvError('Open this site using HTTPS for playback.');
-            gv_rate($db,'play',12,60);
-            if($nativeVideo!==''&&!isset($nativeVideos[$nativeVideo]))throw new GvError('Video not found in add-on metadata.');
+            if(!$watchShell)gv_rate($db,'play',12,60);
+            if(!$watchShell&&$nativeVideo!==''&&!isset($nativeVideos[$nativeVideo]))throw new GvError('Video not found in add-on metadata.');
             $playId=$nativeVideo!==''?$nativeVideo:($nativeVideos?(string)array_key_first($nativeVideos):$nativeMetaId);
             $mediaTitle=gv_title($details);$episodeTitle=$nativeVideos[$playId]??'';if($episodeTitle!==''&&$episodeTitle!==$playId&&$episodeTitle!==$mediaTitle)$mediaTitle.=' - '.$episodeTitle;
-            [$streams,$warnings]=gv_streams($db,$key,$type,'',0,1,1,$admin,$catalogAddonId,$nativeType,$playId,$mediaTitle,gv_android_bot());
+            if($sourceRequest)gv_watch_emit(gv_watch_metadata($details,$meta,[],true,$catalogAddonId,$nativeType,$nativeMetaId,$playId,$nativeTarget,$nativeBack,$nativeVideos,$type,$id,$season,$episode,$mediaTitle,$episodeTitle));
+            if(!$watchShell)[$streams,$warnings]=gv_streams($db,$key,$type,'',0,1,1,$admin,$catalogAddonId,$nativeType,$playId,$mediaTitle,gv_android_bot(),$fastWatch,$sourceRequest?(static fn($batch)=>gv_watch_emit(['event'=>'sources','sources'=>gv_watch_wire_sources($batch)])):null,$preferredAddonId);
+            elseif($metadataPending&&gv_title($details)===$nativeMetaId){$details['title']='Loading title…';$mediaTitle=gv_title($details);}
             if(!$admin)$warnings=[];
         }
     }catch(Throwable $e){$ref=gv_catalog_diagnostic($db,$e,(int)$catalogAddonId,'native-playback:'.$catalogKey);$error=($e instanceof GvError?$e->getMessage():'The add-on playback source is temporarily unavailable.').' Error reference: '.$ref;}
@@ -1714,9 +2403,10 @@ if(!$nativeRoute&&$view!=='admin'&&$view!=='list'&&!in_array($view,['catalogs','
         }else{
             if(!$id)throw new GvError('Title not found.');
             if($view==='watch'&&!gv_https()&&!gv_local())throw new GvError('Open this site using HTTPS for playback.');
-            $details=gv_tmdb($db,$key,'/'.$type.'/'.$id,['append_to_response'=>'external_ids'],3600);
+            $details=gv_tmdb($db,$key,'/'.$type.'/'.$id,['append_to_response'=>'external_ids'],3600,$watchShell);
+            if($watchShell&&!$details){$metadataPending=true;$details=['id'=>$id,'title'=>'Loading title…'];}
             if(!empty($details['adult']))throw new GvError('This catalog does not support adult-only titles.');
-            if($type==='tv'){
+            if($type==='tv'&&!$metadataPending){
                 $seasons=array_values(array_filter(is_array($details['seasons']??null)?$details['seasons']:[],static fn($s)=>is_array($s)&&isset($s['season_number'])&&(int)$s['season_number']>=0&&$s['season_number']<=999));
                 $valid=array_map(static fn($s)=>(int)$s['season_number'],$seasons);
                 if(!$valid)throw new GvError('No seasons are available.');
@@ -1724,23 +2414,28 @@ if(!$nativeRoute&&$view!=='admin'&&$view!=='list'&&!in_array($view,['catalogs','
                     if($view==='watch')throw new GvError('Season not found.');
                     $season=in_array(1,$valid,true)?1:$valid[0];
                 }
-                $sData=gv_tmdb($db,$key,'/tv/'.$id.'/season/'.$season,[],3600);
+                $sData=gv_tmdb($db,$key,'/tv/'.$id.'/season/'.$season,[],3600,$watchShell);
                 $episodes=is_array($sData['episodes']??null)?$sData['episodes']:[];
                 foreach($episodes as $ep)if(is_array($ep)&&(int)($ep['episode_number']??0)===$episode){$selectedEpisode=$ep;break;}
-                if($view==='watch'&&!$selectedEpisode)throw new GvError('Episode not found.');
+                if($view==='watch'&&!$watchShell&&!$selectedEpisode)throw new GvError('Episode not found.');
                 if($view==='title'&&!$selectedEpisode){
                     foreach($episodes as $ep)if(is_array($ep)&&(int)($ep['episode_number']??0)>0){$selectedEpisode=$ep;$episode=(int)$ep['episode_number'];break;}
                 }
             }
             if($view==='watch'){
-                gv_rate($db,'play',12,60);
-                try{$imdb=gv_imdb($db,$key,$type,$id,$details);}catch(GvError $e){$imdb='';}
+                if(!$watchShell)gv_rate($db,'play',12,60);
+                $imdb='';if(!$watchShell)try{$imdb=gv_imdb($db,$key,$type,$id,$details);}catch(GvError $e){$imdb='';}
                 $mediaTitle=gv_title($details).($type==='tv'?sprintf(' - S%02dE%02d',$season,$episode).(!empty($selectedEpisode['name'])?' - '.$selectedEpisode['name']:''):'');
-                [$streams,$warnings]=gv_streams($db,$key,$type,$imdb,$id,$season,$episode,$admin,0,'','',$mediaTitle,gv_android_bot());
+                if($sourceRequest)gv_watch_emit(gv_watch_metadata($details,[],$selectedEpisode,false,0,'','','',[],[],[],$type,$id,$season,$episode,$mediaTitle));
+                if(!$watchShell)[$streams,$warnings]=gv_streams($db,$key,$type,$imdb,$id,$season,$episode,$admin,0,'','',$mediaTitle,gv_android_bot(),$fastWatch,$sourceRequest?(static fn($batch)=>gv_watch_emit(['event'=>'sources','sources'=>gv_watch_wire_sources($batch)])):null,$preferredAddonId,gv_content_expected($details,$type,$id,$imdb,$season,$episode,$selectedEpisode));
                 if(!$admin)$warnings=[];
             }
         }
     }catch(Throwable $e){$ref=gv_catalog_diagnostic($db,$e,0,'tmdb:'.$view.':'.$type.':'.$id.':'.$season.':'.$episode);$error=($e instanceof GvError?$e->getMessage():'The catalog or playback source is temporarily unavailable.').' Error reference: '.$ref;}
+}
+if($sourceRequest){
+    if(!$nativeRoute&&$type==='movie'&&!$streams&&$error==='')$error='No source with matching movie title and release year was confirmed. Retry playback to search again.';
+    gv_watch_emit(['event'=>'complete','sources'=>gv_watch_wire_sources($streams),'error'=>$error]);exit;
 }
 // Recommendations are only fetched for the ordinary Watch page; standalone playback stays lean.
 if($view==='watch'&&!$playerOnly&&$details&&!empty($details['id'])&&empty($details['adult'])){
@@ -1756,10 +2451,11 @@ if($view==='watch'&&!$playerOnly&&$details&&!empty($details['id'])&&empty($detai
         }
         return $result;
     };
-    try{$recommendations=$collectRecommendations(gv_tmdb($db,$key,'/'.$type.'/'.$id.'/recommendations',['page'=>1],3600));}catch(Throwable $e){}
+    try{$recommendations=$collectRecommendations(gv_tmdb($db,$key,'/'.$type.'/'.$id.'/recommendations',['page'=>1],3600,true));}catch(Throwable $e){}
     if(!$recommendations){
+        $deferRecommendations=true;
         $recommendationHeading=$type==='tv'?'More series':'More movies';
-        try{$recommendations=$collectRecommendations(gv_tmdb($db,$key,'/'.$type.'/popular',['page'=>1],1800));}catch(Throwable $e){}
+        try{$recommendations=$collectRecommendations(gv_tmdb($db,$key,'/'.$type.'/popular',['page'=>1],1800,true));}catch(Throwable $e){}
     }
 }
 $flash=$_SESSION['gv_flash']??null;unset($_SESSION['gv_flash']);
@@ -1781,7 +2477,7 @@ $posterCard=static function(array $item,string $type,bool $landscape=false):void
     <span class="poster-title"><?=gv_e($title)?></span><span class="poster-year"><?=gv_e($year?:($type==='tv'?'Series':'Movie'))?></span>
 </a>
 <?php };
-$recommendationPanel=static function() use($recommendations,$recommendationHeading,$type,$nativeRoute,$nativeRecommendations,$catalogAddonId,$catalogKey,$nativeExtra):void{
+$recommendationPanel=static function() use($recommendations,$recommendationHeading,$type,$nativeRoute,$nativeRecommendations,$catalogAddonId,$catalogKey,$nativeExtra,$deferRecommendations,$id):void{
 if($nativeRoute){?>
 <aside class="card recommendations-panel" aria-labelledby="recommendations-heading">
     <div class="recommendations-heading"><h2 id="recommendations-heading">More from this category</h2></div>
@@ -1796,7 +2492,7 @@ if($nativeRoute){?>
 </aside>
 <?php return;}
 ?>
-<aside class="card recommendations-panel" aria-labelledby="recommendations-heading">
+<aside class="card recommendations-panel" aria-labelledby="recommendations-heading"<?php if($deferRecommendations):?> data-gc-recommendations="<?=gv_link(['view'=>'home_feed','feed'=>'watch_recommendations','type'=>$type,'id'=>$id])?>"<?php endif;?>>
     <div class="recommendations-heading"><h2 id="recommendations-heading"><?=gv_e($recommendationHeading)?></h2></div>
     <?php if($recommendations):?>
     <div class="recommendations-list">
@@ -1815,7 +2511,7 @@ if($nativeRoute){?>
         </a>
         <?php endforeach;?>
     </div>
-    <?php else:?><p class="muted small">No recommendations available right now.</p><?php endif;?>
+    <?php else:?><p class="muted small" id="gc-rec-empty"><?=$deferRecommendations?'Loading recommendations…':'No recommendations available right now.'?></p><?php endif;?>
 </aside>
 <?php }; ?>
 <!doctype html>
@@ -2133,12 +2829,18 @@ input:not([type=checkbox]):not([type=range]),select,textarea{background:#10121b;
 .gc-controls-hidden .gc-embed-brand{opacity:0}
 .gc-embed-ready.gc-loading video{filter:brightness(.48)}
 .gc-embed-center{gap:14px;width:min(90%,460px)}
-.gc-embed-spinner{--wheel-step:45deg;--wheel-gap:3deg;--wheel-active-start:0deg;--wheel-active-end:45deg;--wheel-progress:0%;width:clamp(100px,15vw,215px);aspect-ratio:1;background:none;box-shadow:none}
-.gc-embed-wheel-track{position:absolute;inset:0;border-radius:50%;background:conic-gradient(from -90deg,#44256c 0 var(--wheel-active-start),#b85cff var(--wheel-active-start) var(--wheel-active-end),#38234f var(--wheel-active-end) 360deg);mask-image:repeating-conic-gradient(from -90deg,#000 0 calc(var(--wheel-step) - var(--wheel-gap)),transparent calc(var(--wheel-step) - var(--wheel-gap)) var(--wheel-step));box-shadow:0 0 30px #8b5cf63d}
-.gc-embed-spinner::before{z-index:1;inset:15%;background:#0e1021e8;border:1px solid #7852b345;box-shadow:inset 0 0 36px #090714}
-.gc-embed-spinner::after{z-index:2;border-top-color:#cb77ff;border-right-color:#9c54f955;inset:-5px;border-width:2px}
-.gc-embed-wheel-number{z-index:3;gap:6px}.gc-embed-wheel-number strong{font-size:clamp(22px,3.1vw,46px);font-weight:750;color:#fff}
-.gc-embed-wheel-number small{color:#d2c5e8;font-size:clamp(9px,1vw,13px);letter-spacing:0;text-transform:none}
+/* Premium player connection indicator: one continuous, animated accent ring. */
+.gc-embed-spinner{--loader-size:clamp(104px,13vw,144px);width:var(--loader-size);aspect-ratio:1;background:radial-gradient(circle at 45% 35%,#171327e8,#0a0913e8 75%);box-shadow:0 6px 24px #0005,inset 0 0 22px #0b061960}
+.gc-embed-spinner::before,.gc-embed-spinner::after{content:none}
+.gc-embed-wheel-track{position:absolute;inset:0;display:block;width:100%;height:100%;overflow:visible;pointer-events:none}
+.gc-embed-wheel-arc{transform-origin:center;transform-box:view-box;animation:gc-premium-ring 1.65s linear infinite;filter:drop-shadow(0 0 3px #a855f788)}
+@keyframes gc-premium-ring{from{transform:rotate(-90deg)}to{transform:rotate(270deg)}}
+.gc-embed-wheel-number{z-index:3;gap:5px;align-items:center;justify-content:center;line-height:1.15;max-width:88%}
+.gc-embed-wheel-number strong{font-size:clamp(16px,calc(var(--loader-size)*.19),27px);font-weight:700;color:#fff;letter-spacing:.015em;font-variant-numeric:tabular-nums;white-space:nowrap}
+.gc-embed-wheel-number small{color:#dcd7e7;font-size:clamp(8px,calc(var(--loader-size)*.075),11px);font-weight:400;letter-spacing:-.01em;text-transform:none;white-space:nowrap}
+#gc-embed-spinner:not([hidden]) + #gc-embed-message{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;margin:0;padding:0}
+#gc-embed-center:has(#gc-embed-spinner:not([hidden])){top:50%;left:50%}
+@media(prefers-reduced-motion:reduce){.gc-embed-wheel-arc{animation:none;transform:rotate(-90deg)}}
 .gc-embed-message{font-size:clamp(12px,1.1vw,18px);color:#e4daf6}
 .gc-embed-center button{background:#7c3aed;color:white;box-shadow:0 4px 30px #6d28d955}
 .gc-embed-center button:hover{background:#9253fa}
@@ -2153,7 +2855,7 @@ input:not([type=checkbox]):not([type=range]),select,textarea{background:#10121b;
 @media(max-width:1320px) and (min-width:1101px){.top{gap:17px}.nav{gap:18px;padding-left:18px;font-size:14px}.brand{font-size:17px}.search{width:210px;flex:0 1 220px}.admin-link{padding-left:15px}}
 @media(max-width:1100px){.top{min-height:0;gap:12px 18px;padding:12px var(--gutter)}.brand{flex:1;font-size:19px}.admin-link{order:2;padding:0;border-left:0}.nav{order:3;justify-content:flex-start;gap:24px;width:100%;padding:0;border:0;font-size:15px}.search{order:4;width:100%;flex:1 0 100%;max-width:none}.hero-home{height:390px}.hero-home .hero-body{max-width:85%}.hero h1{font-size:clamp(32px,5vw,54px)}.grid,.catalog-grid,.movie-shelf .grid,.series-shelf .grid{grid-template-columns:repeat(4,minmax(0,1fr))}.poster-title{font-size:15px}}
 @media(max-width:560px){:root{--gutter:14px}.top{padding:10px var(--gutter);gap:4px 9px;position:relative}.brand{font-size:16px;gap:8px}.brand-mark{width:27px;height:27px}.nav{display:flex;overflow-x:auto;flex-wrap:nowrap;gap:21px;font-size:13px;padding:2px 0;scrollbar-width:none}.nav a{padding:8px 0 11px}.search{border-radius:8px}.search input[type=search]{font-size:13px;padding:9px 0}.admin-link{font-size:13px}.hero-home,.hero{height:430px;min-height:0;align-items:flex-end}.hero-home .hero-art,.hero .hero-art{object-position:65% center;max-width:none;width:100%}.hero-home:after,.hero:after{background:linear-gradient(0deg,#0b0c12 0%,#0b0c12ed 27%,#0b0c1270 61%,#0b0c1210 100%)}.hero .hero-body,.hero-home .hero-body{padding:24px var(--gutter) 62px;max-width:none;width:100%}.hero h1{font-size:33px;line-height:1.08}.hero .btn{min-height:43px;padding:10px 15px;font-size:14px}.hero-watch,.hero-info{min-width:0}.hero .btn-row{gap:10px}.hero p{font-size:14px;-webkit-line-clamp:3;margin-bottom:17px}.hero-pagination{bottom:15px;right:var(--gutter);gap:4px}.hero-pagination button{min-width:30px;min-height:28px}.grid,.catalog-grid,.movie-shelf .grid,.series-shelf .grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:18px 12px}.shelf{margin-bottom:28px}.movie-shelf{margin-top:0}.section-title h2{font-size:23px}.poster-title{font-size:14px}.detail-wrap .hero{min-height:0;height:430px}.detail-wrap .hero-body{padding:20px 16px 24px}.detail-wrap .hero p{-webkit-line-clamp:4}.gc-embed-row button.gc-embed-play{min-height:35px;min-width:35px}.gc-embed-row button.gc-embed-track-button{padding:5px 7px;font-size:10px}}
-@media(max-height:330px){.gc-embed-spinner{width:72px}.gc-embed-spinner::before{inset:15%}.gc-embed-wheel-number strong{font-size:17px}.gc-embed-wheel-number small{font-size:8px}.gc-embed-center{top:42%;gap:5px}.gc-embed-message{font-size:10px}.gc-embed-brand{top:7px!important;left:9px!important;font-size:10px!important}.gc-embed-brand .brand-mark{width:17px!important;height:17px!important}.gc-embed-chrome{padding-bottom:5px!important;padding-top:18px!important}.gc-embed-row button.gc-embed-play{min-width:29px;min-height:29px}.gc-embed-settings{bottom:56px;max-height:calc(100dvh - 65px);padding:9px;gap:8px}}
+@media(max-height:330px){.gc-embed-spinner{--loader-size:88px}.gc-embed-center{top:42%;gap:5px}.gc-embed-message{font-size:10px}.gc-embed-brand{top:7px!important;left:9px!important;font-size:10px!important}.gc-embed-brand .brand-mark{width:17px!important;height:17px!important}.gc-embed-chrome{padding-bottom:5px!important;padding-top:18px!important}.gc-embed-row button.gc-embed-play{min-width:29px;min-height:29px}.gc-embed-settings{bottom:56px;max-height:calc(100dvh - 65px);padding:9px;gap:8px}}
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
 
 /* Watch and standalone routes share playback chrome, with compact sizing in the Watch layout. */
@@ -2162,9 +2864,7 @@ input:not([type=checkbox]):not([type=range]),select,textarea{background:#10121b;
 .player:-webkit-full-screen{width:100%;height:100%;aspect-ratio:auto;border:0;border-radius:0;background:#000}
 .player:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
 body:not(.player-only) .watch-wrap .player{container-type:inline-size}
-body:not(.player-only) .watch-wrap .player:not(:fullscreen) .gc-embed-spinner{width:clamp(72px,17cqw,215px)}
-body:not(.player-only) .watch-wrap .player:not(:fullscreen) .gc-embed-wheel-number strong{font-size:clamp(17px,3.1cqw,46px)}
-body:not(.player-only) .watch-wrap .player:not(:fullscreen) .gc-embed-wheel-number small{font-size:clamp(8px,1.5cqw,13px)}
+body:not(.player-only) .watch-wrap .player:not(:fullscreen) .gc-embed-spinner{--loader-size:clamp(88px,15cqw,144px)}
 body:not(.player-only) .watch-wrap .player:not(:fullscreen) .gc-embed-settings{max-height:min(calc(100dvh - 100px),calc(56.25cqw - 65px));width:min(290px,calc(100cqw - 24px))}
 @container(max-width:600px){
     .gc-embed-row{gap:2px}.gc-embed-row button{min-width:33px;min-height:34px;padding:4px 6px;font-size:12px}
@@ -2276,9 +2976,12 @@ body{width:100%;overflow-x:hidden;overscroll-behavior-x:none}
 #gc-embed-ui:before{content:"";position:absolute;inset:0;background:linear-gradient(#01060db5,transparent 24%,transparent 51%,#01060d59 68%,#010409eb 100%);transition:opacity .25s}
 #gc-embed-ui svg{display:block;pointer-events:none;width:100%;height:100%}
 #gc-embed-ui .gc-embed-brand{left:max(var(--edge),env(safe-area-inset-left));right:max(var(--edge),env(safe-area-inset-right));top:max(3.5%,env(safe-area-inset-top));font:700 clamp(12px,1.36cqw,25px)/1.2 "Segoe UI",Arial,sans-serif;gap:1cqw;text-shadow:0 2px 7px #0008}
-.gc-return{display:grid;place-items:center;color:white;pointer-events:auto;border-right:1px solid #ffffff85;padding-right:1.25cqw;margin-left:-.45cqw;margin-right:.6cqw;height:clamp(26px,2.1cqw,44px);width:clamp(36px,3.4cqw,72px)}
-.gc-logo{color:#b55aff;width:clamp(18px,2cqw,40px);aspect-ratio:1;flex:none}
-.gc-word,.gc-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.gc-return{display:grid;place-items:center;color:white;pointer-events:auto;background:#ffffff13;border:1px solid #ffffff18;border-radius:50%;box-shadow:0 2px 10px #0005;margin:0 .15cqw 0 0;padding:0;width:clamp(28px,2.65cqw,50px);height:clamp(28px,2.65cqw,50px);flex:none;transition:background .16s}.gc-return:hover{background:#ffffff30}#gc-embed-ui .gc-return svg{width:53%;height:53%}
+.gc-logo{color:#ab54f5;width:clamp(24px,2.7cqw,48px);aspect-ratio:1;flex:none;filter:drop-shadow(0 0 8px #a855f760)}
+.gc-word,.gc-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.gc-word{display:flex;flex-direction:column;justify-content:center;min-width:0;line-height:1.05}
+#gc-embed-ui .gc-premium-lockup{width:clamp(166px,26cqw,372px);height:auto;max-width:calc(100% - 84px);flex:0 1 auto;min-width:0;filter:drop-shadow(0 2px 4px #000a)}
+@container(max-width:430px){#gc-embed-ui .gc-premium-lockup{width:clamp(146px,46cqw,194px);max-width:calc(100% - 88px)}}
+@media(max-height:330px){#gc-embed-ui .gc-premium-lockup{width:clamp(156px,23cqw,246px);max-height:46px}}
 #gc-embed-clock{margin-left:auto;font-weight:400;white-space:nowrap;letter-spacing:0}
 #gc-transport{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);display:flex;align-items:center;gap:clamp(14px,4.2cqw,90px);transition:opacity .24s}
 #gc-transport button,#gc-embed-ui .gc-embed-row button{display:grid;place-items:center;pointer-events:auto;background:none;color:white;margin:0;padding:0;border:0;min-width:0;min-height:0;box-shadow:none;aspect-ratio:1;border-radius:50%;transition:background .16s,transform .16s}
@@ -2333,7 +3036,7 @@ body{width:100%;overflow-x:hidden;overscroll-behavior-x:none}
 @container (max-height:310px){
  .gc-facts{display:none}.gc-title{font-size:15px;margin:0}.gc-now{bottom:67px;right:36%}
  #gc-embed-center{gap:2px;top:43%}
- #gc-embed-center .gc-embed-spinner{width:62px}
+ #gc-embed-center .gc-embed-spinner{--loader-size:88px}
 }
 @container (max-height:235px){.gc-now{display:none}#gc-embed-center .gc-embed-message{font-size:10px}}
 @media(prefers-reduced-motion:reduce){#gc-embed-ui *{transition:none!important}}
@@ -2558,12 +3261,194 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
  .gc-shell .wrap .btn-row{gap:8px}
 }
 @media(max-width:480px){.gc-inner .catalog-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+/* Episode browser only: compact, responsive rows and a single season selector. */
+.gc-shell .wrap:not(.home-wrap) .gc-episodes{background:linear-gradient(145deg,#17151f,#13121b 75%);padding:clamp(16px,2vw,30px);scroll-margin-top:calc(var(--navh,76px) + 18px)}
+.gc-episodes .gc-episodes-header{display:flex;align-items:center;justify-content:space-between;gap:16px;margin:0 0 18px}
+.gc-episodes .gc-episodes-header h2{font-size:clamp(22px,1.65vw,30px);font-weight:680;letter-spacing:-.035em;line-height:1.2;color:#f6f4fa;margin:0}
+.gc-episode-season-form{display:flex;align-items:center;gap:9px;min-width:0;margin:0}
+.gc-episode-season{position:relative;min-width:0;width:clamp(140px,14vw,220px)}
+.gc-episode-season select{width:100%;min-width:0;appearance:none;cursor:pointer;color-scheme:dark;background:#211e2e;color:#f0edf7;border:1px solid #ffffff25;border-radius:10px;min-height:44px;padding:10px 38px 10px 15px;font:600 14px/1.3 var(--sans);text-overflow:ellipsis}
+.gc-episode-season:after{content:"";position:absolute;right:16px;top:calc(50% - 5px);width:8px;height:8px;border:solid #c6b9dc;border-width:0 2px 2px 0;transform:rotate(45deg);pointer-events:none}
+.gc-episode-season select:hover{border-color:#a46af1}
+.gc-episode-season select:focus-visible{outline:2px solid #bb91f9;outline-offset:3px}
+.gc-episode-list{display:grid;gap:8px;min-width:0}
+.gc-episode-row{position:relative;display:grid;grid-template-columns:42px minmax(0,1fr) 44px;align-items:center;gap:18px;min-height:84px;padding:12px 16px;background:#1b1923;border:1px solid #ffffff0d;border-radius:11px;color:#eeebf6;text-decoration:none;transition:background .16s,border-color .16s,box-shadow .16s;min-width:0}
+.gc-episode-row.has-art{grid-template-columns:42px minmax(100px,150px) minmax(0,1fr) 44px}
+.gc-episode-row:hover{background:#262032;border-color:#a779de55;color:#fff}
+.gc-episode-row:focus-visible{outline:2px solid #c097ff;outline-offset:3px}
+.gc-episode-row.is-selected{background:linear-gradient(95deg,#332247,#211b31 75%);border-color:#a875f48c;box-shadow:inset 3px 0 #ae70ff}
+.gc-episode-number{font-size:clamp(17px,1.35vw,23px);font-weight:650;font-variant-numeric:tabular-nums;letter-spacing:-.04em;color:#9f96ae;text-align:center;white-space:nowrap}
+.gc-episode-row.is-selected .gc-episode-number{color:#d0a8ff}
+.gc-episode-art{display:block;width:100%;aspect-ratio:16/9;border-radius:7px;object-fit:cover;background:#24202b}
+.gc-episode-body{min-width:0;display:grid;gap:5px}
+.gc-episodes .gc-episode-title{font:650 clamp(15px,1.06vw,18px)/1.35 var(--sans);letter-spacing:-.015em;color:#f3f0f8;margin:0;overflow-wrap:anywhere}
+.gc-episodes .gc-episode-description{font-size:13px;line-height:1.45;color:#aaa4b7;margin:0;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
+.gc-episode-selected{font-size:12px;font-weight:600;line-height:1.3;color:#d6b0ff}
+.gc-episode-play{display:grid;place-items:center;width:42px;height:42px;justify-self:end;border-radius:50%;border:1px solid #ffffff19;background:#332e40;color:#eee8fa;transition:background .16s,border-color .16s}
+.gc-episode-play:before{content:"";display:block;width:12px;height:14px;margin-left:2px;background:currentColor;clip-path:polygon(0 0,100% 50%,0 100%)}
+.gc-episode-row:hover .gc-episode-play,.gc-episode-row.is-selected .gc-episode-play{background:#873de9;border-color:#ba87ff;color:#fff}
+.gc-episodes .gc-episode-empty{padding:18px 4px;color:#b4aebf;margin:0;font-size:14px}
+@media(max-width:720px){
+ .gc-episode-row{grid-template-columns:30px minmax(0,1fr) 40px;gap:12px;padding:11px 12px;min-height:74px}
+ .gc-episode-row.has-art{grid-template-columns:30px minmax(80px,104px) minmax(0,1fr) 40px}
+ .gc-episode-play{width:38px;height:38px}
+ .gc-episodes .gc-episode-description{-webkit-line-clamp:1}
+}
+@media(max-width:460px){
+ .gc-episodes .gc-episodes-header{gap:10px;margin-bottom:14px}
+ .gc-episode-season{width:132px}
+ .gc-episode-season select{font-size:13px;padding-left:10px;padding-right:28px}
+ .gc-episode-season:after{right:11px}
+ .gc-episode-row{grid-template-columns:24px minmax(0,1fr) 36px;gap:9px;padding:11px 9px;min-height:70px}
+ .gc-episode-row.has-art{grid-template-columns:24px 70px minmax(0,1fr) 36px}
+ .gc-episode-number{font-size:15px}
+ .gc-episode-play{width:34px;height:34px}
+ .gc-episodes .gc-episode-title{font-size:14px}
+ .gc-episodes .gc-episode-description{display:none}
+}
+@media(max-width:340px){
+ .gc-episodes .gc-episodes-header{flex-wrap:wrap}
+ .gc-episode-row.has-art{grid-template-columns:20px 54px minmax(0,1fr) 34px;gap:7px}
+}
+@media(prefers-reduced-motion:reduce){.gc-episode-row,.gc-episode-play{transition:none}}
+
+/* Small now-playing cover, inherited controls visibility. */
+.gc-now{display:flex;align-items:flex-end;gap:clamp(9px,1.15cqw,18px);pointer-events:none}
+.gc-now-copy{flex:1;min-width:0}
+.gc-now-poster{display:block;flex:none;width:clamp(32px,5cqw,70px);height:auto;aspect-ratio:2/3;object-fit:cover;border:1px solid #ffffff38;border-radius:6px;box-shadow:0 3px 13px #0008}
+@container (max-height:370px){.gc-now-poster{width:34px;border-radius:4px}}
+@container (max-height:310px){.gc-now-poster{width:27px;border-radius:4px}.gc-now{gap:7px}}
+@container (max-height:235px){.gc-now{display:none}}
+.gc-source-searching #gc-embed-ui.gc-busy .gc-now{opacity:1}
+.gc-source-searching.gc-controls-hidden #gc-embed-ui.gc-busy .gc-now{opacity:0}
+
+/* Same premium lockup as the player, sized for the existing shared header. */
+.gc-shell .top .brand>.gc-header-lockup{display:block;width:clamp(190px,18vw,345px);height:auto;max-width:100%;flex:0 1 auto;min-width:0;filter:drop-shadow(0 2px 4px #000a)}
+@media(max-width:1100px){.gc-shell .top .brand>.gc-header-lockup{width:250px;max-height:48px}}
+@media(max-width:720px){.gc-shell .top .brand>.gc-header-lockup{width:clamp(155px,53vw,238px);max-height:44px}}
+/* Cast handoff keeps the existing player controls as the remote. */
+#gc-embed-cast-state{position:absolute;left:50%;top:31%;transform:translate(-50%,-50%);width:max-content;max-width:86%;text-align:center;color:#eee4ff;font-size:clamp(12px,1.4cqw,21px);font-weight:550;text-shadow:0 2px 8px #000;pointer-events:none}
+#gc-embed-ui #gc-embed-cast[aria-pressed=true]{color:#c68aff;background:#a855f729;box-shadow:0 0 0 1px #a855f780}
+
+/* Home and individual TMDB title pages only. The sharp hero dissolves into the persistent,
+   softly blurred colors of the same title instead of ending in a black rectangle. */
+body.gc-cinematic{isolation:isolate}
+.gc-page-ambient{position:fixed;inset:0;z-index:-1;overflow:hidden;pointer-events:none;background:radial-gradient(ellipse at 80% 12%,#382343 0%,transparent 60%),radial-gradient(ellipse at 15% 66%,#23203d 0%,transparent 65%),#080911}
+.gc-page-ambient img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:center;filter:blur(44px) brightness(.85) saturate(1.05);transform:scale(1.16);opacity:0;transition:opacity .48s ease;pointer-events:none}
+.gc-page-ambient img.gc-ambient-visible{opacity:1}
+.gc-page-ambient:after{content:"";position:absolute;inset:0;background:linear-gradient(180deg,#08091044 0%,#08091065 43%,#080910a8 100%);pointer-events:none}
+.gc-front .hero-home,.gc-front.gc-inner .detail-wrap .gc-feature{background:transparent;align-items:flex-end}
+.gc-front .hero-home{height:auto;min-height:clamp(520px,80vh,880px);min-height:clamp(520px,80svh,880px)}
+.gc-front.gc-inner .detail-wrap .gc-feature{min-height:clamp(520px,80vh,880px);min-height:clamp(520px,80svh,880px);margin-bottom:24px}
+.gc-front .hero-home .hero-art,.gc-front.gc-inner .gc-feature .hero-art{width:100%;height:100%;object-position:center 39%;mask-image:linear-gradient(to bottom,#000 0%,#000 57%,#000d 72%,transparent 100%);-webkit-mask-image:linear-gradient(to bottom,#000 0%,#000 57%,#000d 72%,transparent 100%)}
+.gc-front .hero-home:after,.gc-front.gc-inner .detail-wrap .gc-feature:after{background:linear-gradient(90deg,#080910cc 0%,#08091073 34%,#08091025 62%,transparent 90%),linear-gradient(0deg,#080910ba 0%,#08091066 30%,transparent 67%),linear-gradient(180deg,#08091038,transparent 25%);mask-image:linear-gradient(#000 0%,#000 82%,transparent 100%);-webkit-mask-image:linear-gradient(#000 0%,#000 82%,transparent 100%)}
+.gc-front .hero-home .hero-body{padding-top:calc(var(--navh) + 32px);padding-bottom:clamp(74px,10vh,128px);width:min(68%,970px);max-width:none}
+.gc-front.gc-inner .gc-feature .hero-body{padding-top:calc(var(--navh) + 32px);padding-bottom:clamp(64px,9vh,110px);max-width:min(76%,960px)}
+.gc-front .hero-body :is(h1,p,.title-meta,.featured-label,.gc-label,.genres){text-shadow:0 2px 12px #000c}
+.gc-front .hero-pagination{bottom:clamp(23px,5vh,76px)}
+.gc-cinematic .home-wrap .shelf .section-title h2{text-shadow:0 2px 12px #0008}
+.gc-cinematic .detail-wrap :is(.card,.catalog-filter,.catalog-group){background:linear-gradient(135deg,#141320b8,#101019a8);border-color:#ffffff18}
+.gc-cinematic .footer{background:transparent}
+@media(max-width:1100px){
+ .gc-front .hero-home .hero-body{width:min(85%,860px)}
+}
+@media(max-width:720px){
+ .gc-front .hero-home,.gc-front.gc-inner .detail-wrap .gc-feature{height:auto;min-height:clamp(510px,84vh,690px);min-height:clamp(510px,84svh,690px)}
+ .gc-front .hero-home .hero-art,.gc-front.gc-inner .gc-feature .hero-art{height:clamp(310px,52vh,485px);height:clamp(310px,52svh,485px);object-position:57% 32%;mask-image:linear-gradient(#000 0%,#000 47%,transparent 100%);-webkit-mask-image:linear-gradient(#000 0%,#000 47%,transparent 100%)}
+ .gc-front .hero-home:after,.gc-front.gc-inner .detail-wrap .gc-feature:after{background:linear-gradient(0deg,#080910c0 0%,#08091066 46%,transparent 78%),linear-gradient(90deg,#08091035,transparent);mask-image:linear-gradient(#000 0%,#000 85%,transparent 100%);-webkit-mask-image:linear-gradient(#000 0%,#000 85%,transparent 100%)}
+ .gc-front .hero-home .hero-body,.gc-front.gc-inner .gc-feature .hero-body{max-width:none;width:100%;padding:clamp(225px,38vh,340px) var(--gutter) 64px}
+ .gc-front .hero-pagination{bottom:12px}
+ .gc-front .hero-home .hero-body .btn-row{flex-wrap:wrap}
+ .gc-page-ambient img{filter:blur(30px) brightness(.77) saturate(1.05);transform:scale(1.23)}
+}
+@media(prefers-reduced-motion:reduce){.gc-page-ambient img{transition:none}}
+/* The artwork starts below, not behind, the navigation. Keep its top visible. */
+.gc-front #gc-home-hero:first-child,.gc-front.gc-inner .detail-wrap .gc-feature:first-child{margin-top:0}
+.gc-front .hero-home .hero-art,.gc-front.gc-inner .gc-feature .hero-art{object-position:center top}
+@media(min-width:721px){
+ .gc-front .hero-home .hero-body,.gc-front.gc-inner .gc-feature .hero-body{padding-top:clamp(28px,4vw,76px)}
+}
+@media(max-width:720px){
+ .gc-front .hero-home .hero-art,.gc-front.gc-inner .gc-feature .hero-art{object-position:57% top}
+}
+
+/* Compact native catalog layout; scoped to add-on browsing only. */
+.gc-shell .wrap:has(>.gc-addon-hub){min-width:0;max-width:100%;box-sizing:border-box;overflow:hidden}
+.gc-shell .wrap:has(>.gc-addon-hub)>.catalog-title{margin:0 0 12px}
+.gc-shell .wrap:has(>.gc-addon-hub)>.catalog-title h1{font-size:26px;line-height:1.15}
+.gc-shell .wrap:has(>.gc-addon-hub)>.catalog-title:before{display:none}
+.gc-addon-hub{width:100%;min-width:0;max-width:100%;overflow:hidden}
+.gc-addon-toolbar{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin:0 0 14px}
+.gc-shell .gc-addon-toolbar input:not([type=hidden]),.gc-shell .gc-addon-toolbar select{box-sizing:border-box;width:auto;flex:0 1 190px;min-width:0;max-width:190px;height:34px;min-height:34px;padding:6px 10px;font-size:12px;border-radius:6px}
+.gc-shell .gc-addon-toolbar .btn{min-height:34px;height:34px;padding:6px 12px;font-size:12px;border-radius:6px}
+.gc-shell .wrap:not(.home-wrap) .gc-addon-hub .catalog-group{background:none;border:0;padding:0;margin:0 0 20px;box-shadow:none;min-width:0;max-width:100%;border-radius:0}
+.gc-shell .gc-addon-hub .catalog-group>.section-title{margin:0 0 6px;gap:8px}
+.gc-shell .gc-addon-hub .catalog-group>.section-title h2{font-size:16px;color:#b8b3c6;letter-spacing:0}
+.gc-addon-tabs{display:flex;gap:6px;overflow-x:auto;padding:2px 0 8px;scrollbar-width:thin;max-width:100%}
+.gc-addon-tabs a{flex:none;white-space:nowrap;border:1px solid #ffffff18;border-radius:6px;padding:6px 10px;background:#171421;color:inherit;text-decoration:none;font-size:12px;line-height:1.2}
+.gc-addon-tabs a:hover,.gc-addon-tabs a:focus-visible{border-color:#a66cff;background:#352050}
+.gc-addon-shelf{margin:8px 0 16px;scroll-margin-top:90px;min-width:0;max-width:100%}
+.gc-addon-heading{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:7px}
+.gc-addon-heading h3{margin:0;font-size:17px;line-height:1.2}.gc-addon-heading .view-all{font-size:12px;white-space:nowrap}
+.gc-addon-rail{display:flex;gap:9px;overflow-x:auto;padding:2px 2px 7px;scroll-snap-type:x proximity;min-height:0;max-width:100%;scrollbar-width:thin;font-size:12px;color:#aaa5b7}
+.gc-addon-rail>p{margin:0;padding:4px 0;font-size:12px}
+.gc-addon-item{flex:0 0 clamp(132px,12vw,184px);min-width:0;scroll-snap-align:start;color:inherit;text-decoration:none;display:flex;flex-direction:column;gap:4px}
+.gc-addon-art{aspect-ratio:16/9;position:relative;border:1px solid #ffffff19;border-radius:7px;overflow:hidden;background:#171421;display:grid;place-items:center;text-align:center;padding:6px}
+.gc-addon-art img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#15121c}
+.gc-addon-item strong{font-size:12px;line-height:1.3;color:#eee;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.gc-addon-item small{font-size:11px;color:#a7a3b3;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.gc-addon-item:hover .gc-addon-art,.gc-addon-item:focus-visible .gc-addon-art{border-color:#a66cff;box-shadow:0 0 0 1px #a66cff55}.gc-addon-art span{overflow-wrap:anywhere}
+@media(max-width:560px){.gc-shell .gc-addon-toolbar input:not([type=hidden]),.gc-shell .gc-addon-toolbar select{flex:1 1 125px;max-width:none}.gc-addon-item{flex-basis:132px}.gc-addon-heading h3{font-size:15px}}
 </style>
 </head>
-<body class="<?=$playerOnly?'player-only':($view==='admin'?'gc-shell gc-admin':($isHome?'gc-shell gc-front gc-home':'gc-shell gc-front gc-inner'))?>">
+<?php
+// Only pages with the cinematic hero receive the ambient artwork and its CSS scope.
+// Catalogs, search, lists, add-on pages, playback and admin keep the original shell.
+$gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error));
+?>
+<body class="<?=$playerOnly?'player-only':($view==='admin'?'gc-shell gc-admin':($isHome?'gc-shell gc-front gc-home':'gc-shell gc-front gc-inner'))?><?=$gcCinematic?' gc-cinematic':''?>">
+<?php if($gcCinematic):
+    $gcAmbientSrc=$isHome?'':(gv_image($details['backdrop_path']??null,'w780')?:gv_image($details['poster_path']??null,'w342'));
+?><div id="gc-page-ambient" class="gc-page-ambient" data-src="<?=gv_e($gcAmbientSrc)?>" aria-hidden="true"></div><?php endif;?>
 <?php if(!$playerOnly):?>
 <header class="top">
-    <a class="brand" href="<?=gv_link()?>"><span class="brand-mark" aria-hidden="true"></span><span><?=gv_e($site)?></span></a>
+    <a class="brand" href="<?=gv_link()?>" aria-label="<?=gv_e($site)?>"><?php if($site==='GameChanger OTT'):?>
+    <svg xmlns="http://www.w3.org/2000/svg" class="gc-header-lockup" viewBox="0 0 430 82" role="img" aria-label="GameChanger OTT" preserveAspectRatio="xMinYMid meet">
+<title>GameChanger OTT</title>
+<defs>
+ <linearGradient id="gc-header-metal-face" x1="0" y1="15" x2="0" y2="44" gradientUnits="userSpaceOnUse">
+  <stop offset="0" stop-color="#fff"/><stop offset=".29" stop-color="#f3f4fb"/><stop offset=".49" stop-color="#c0c4d6"/><stop offset=".53" stop-color="#e1e3ee"/><stop offset="1" stop-color="#a7aaba"/>
+ </linearGradient>
+ <linearGradient id="gc-header-metal-edge" x1="0" y1="14" x2="0" y2="45" gradientUnits="userSpaceOnUse">
+  <stop stop-color="#fff"/><stop offset=".5" stop-color="#dee3f0"/><stop offset="1" stop-color="#79788f"/>
+ </linearGradient>
+ <linearGradient id="gc-header-purple-left" x1="8" y1="8" x2="26" y2="77" gradientUnits="userSpaceOnUse">
+  <stop stop-color="#f4d9ff"/><stop offset=".25" stop-color="#c98aff"/><stop offset=".63" stop-color="#8f3cfa"/><stop offset="1" stop-color="#6f2bdf"/>
+ </linearGradient>
+ <linearGradient id="gc-header-purple-top" x1="12" y1="6" x2="75" y2="42" gradientUnits="userSpaceOnUse">
+  <stop stop-color="#f3d6ff"/><stop offset=".35" stop-color="#bb69ff"/><stop offset="1" stop-color="#7633d5"/>
+ </linearGradient>
+ <linearGradient id="gc-header-purple-bottom" x1="75" y1="41" x2="13" y2="74" gradientUnits="userSpaceOnUse">
+  <stop stop-color="#b765ff"/><stop offset=".44" stop-color="#8a36ed"/><stop offset="1" stop-color="#3d1b82"/>
+ </linearGradient>
+ <linearGradient id="gc-header-purple-rim" x1="12" y1="7" x2="68" y2="58" gradientUnits="userSpaceOnUse">
+  <stop stop-color="#f5ddff"/><stop offset=".42" stop-color="#bb72ff"/><stop offset="1" stop-color="#6d31cd"/>
+ </linearGradient>
+ <linearGradient id="gc-header-ott-face" x1="0" y1="55" x2="0" y2="68" gradientUnits="userSpaceOnUse"><stop stop-color="#f0eaff"/><stop offset="1" stop-color="#b7abc9"/></linearGradient>
+ <linearGradient id="gc-header-brand-rule"><stop stop-color="#a959f3" stop-opacity=".75"/><stop offset=".62" stop-color="#cda6f3" stop-opacity=".3"/><stop offset="1" stop-color="#cda6f3" stop-opacity="0"/></linearGradient>
+</defs>
+<!-- Three independently shaded faces form a continuous faceted play emblem. -->
+<path d="M11 10 76 44 11 80Z M25 29V58L52 44Z" fill="#190b39" fill-rule="evenodd" transform="translate(1 1)"/>
+<path d="M11 5 23 23 23 55 11 75Z" fill="url(#gc-header-purple-left)"/>
+<path d="M11 5 78 41 55 41 23 23Z" fill="url(#gc-header-purple-top)"/>
+<path d="M78 41 11 75 23 55 55 41Z" fill="url(#gc-header-purple-bottom)"/>
+<path d="M11 5 78 41 11 75Z M23 23V55L55 41Z" fill="none" stroke="url(#gc-header-purple-rim)" stroke-width="1.2" stroke-linejoin="round"/>
+<path d="M13 8 74 41M13 72V9M25 26 54 41" fill="none" stroke="#f5ddff" stroke-opacity=".47" stroke-width=".8" stroke-linecap="round"/>
+<path d="M102.54 44Q99.6 44 97.21 42.71Q94.82 41.41 93.41 38.92Q92 36.43 92 32.85V26.15Q92 20.78 95.11 17.89Q98.21 15 103.53 15Q108.8 15 111.68 17.73Q114.56 20.46 114.56 25.12V25.28H109.25V24.96Q109.25 23.48 108.61 22.29Q107.98 21.09 106.71 20.4Q105.45 19.7 103.53 19.7Q100.66 19.7 99.03 21.41Q97.39 23.13 97.39 26.07V32.93Q97.39 35.83 99.03 37.61Q100.66 39.38 103.61 39.38Q106.55 39.38 107.9 37.87Q109.25 36.35 109.25 34.04V33.64H102.46V29.18H114.56V43.44H109.57V40.77H108.84Q108.55 41.45 107.92 42.21Q107.29 42.96 106.02 43.48Q104.75 44 102.54 44ZM121.67 43.44 129.19 15.56H138.59L146.11 43.44H140.55L139 37.31H128.78L127.23 43.44ZM130.05 32.45H137.73L134.26 18.86H133.52ZM153.47 43.44V15.56H163.48L168.43 39.86H169.16L174.11 15.56H184.12V43.44H178.89V19.42H178.15L173.25 43.44H164.34L159.43 19.42H158.7V43.44ZM193.44 43.44V15.56H211.83V20.34H198.83V26.99H210.69V31.77H198.83V38.66H212.07V43.44ZM230.87 44Q225.56 44 222.46 41.11Q219.35 38.22 219.35 32.85V26.15Q219.35 20.78 222.46 17.89Q225.56 15 230.87 15Q236.15 15 239.03 17.81Q241.91 20.62 241.91 25.52V25.76H236.6V25.36Q236.6 22.89 235.19 21.29Q233.78 19.7 230.87 19.7Q228.01 19.7 226.38 21.41Q224.74 23.13 224.74 26.07V32.93Q224.74 35.83 226.38 37.57Q228.01 39.3 230.87 39.3Q233.78 39.3 235.19 37.69Q236.6 36.07 236.6 33.64V32.93H241.91V33.48Q241.91 38.38 239.03 41.19Q236.15 44 230.87 44ZM250.25 43.44V15.56H255.64V27.07H266.27V15.56H271.66V43.44H266.27V31.85H255.64V43.44ZM279.02 43.44 286.54 15.56H295.94L303.46 43.44H297.9L296.35 37.31H286.13L284.58 43.44ZM287.4 32.45H295.08L291.61 18.86H290.87ZM310.82 43.44V15.56H321.07L326.75 39.86H327.49V15.56H332.8V43.44H322.55L316.86 19.14H316.13V43.44ZM352.01 44Q349.07 44 346.68 42.71Q344.29 41.41 342.88 38.92Q341.47 36.43 341.47 32.85V26.15Q341.47 20.78 344.57 17.89Q347.68 15 352.99 15Q358.27 15 361.15 17.73Q364.03 20.46 364.03 25.12V25.28H358.71V24.96Q358.71 23.48 358.08 22.29Q357.45 21.09 356.18 20.4Q354.91 19.7 352.99 19.7Q350.13 19.7 348.5 21.41Q346.86 23.13 346.86 26.07V32.93Q346.86 35.83 348.5 37.61Q350.13 39.38 353.07 39.38Q356.02 39.38 357.37 37.87Q358.71 36.35 358.71 34.04V33.64H351.93V29.18H364.03V43.44H359.04V40.77H358.31Q358.02 41.45 357.39 42.21Q356.75 42.96 355.49 43.48Q354.22 44 352.01 44ZM373.1 43.44V15.56H391.49V20.34H378.5V26.99H390.35V31.77H378.5V38.66H391.74V43.44ZM399.67 43.44V15.56H412.09Q414.79 15.56 416.79 16.47Q418.79 17.39 419.9 19.06Q421 20.74 421 23.01V23.48Q421 25.99 419.77 27.55Q418.55 29.1 416.75 29.82V30.54Q418.38 30.62 419.28 31.63Q420.18 32.65 420.18 34.32V43.44H414.79V35.08Q414.79 34.12 414.28 33.52Q413.77 32.93 412.58 32.93H405.06V43.44ZM405.06 28.15H411.52Q413.44 28.15 414.52 27.13Q415.61 26.11 415.61 24.44V24.04Q415.61 22.37 414.54 21.35Q413.48 20.34 411.52 20.34H405.06Z" fill="#191a2b" stroke="#101121" stroke-width="1.35" transform="translate(0 1.6)"/>
+<path d="M102.54 44Q99.6 44 97.21 42.71Q94.82 41.41 93.41 38.92Q92 36.43 92 32.85V26.15Q92 20.78 95.11 17.89Q98.21 15 103.53 15Q108.8 15 111.68 17.73Q114.56 20.46 114.56 25.12V25.28H109.25V24.96Q109.25 23.48 108.61 22.29Q107.98 21.09 106.71 20.4Q105.45 19.7 103.53 19.7Q100.66 19.7 99.03 21.41Q97.39 23.13 97.39 26.07V32.93Q97.39 35.83 99.03 37.61Q100.66 39.38 103.61 39.38Q106.55 39.38 107.9 37.87Q109.25 36.35 109.25 34.04V33.64H102.46V29.18H114.56V43.44H109.57V40.77H108.84Q108.55 41.45 107.92 42.21Q107.29 42.96 106.02 43.48Q104.75 44 102.54 44ZM121.67 43.44 129.19 15.56H138.59L146.11 43.44H140.55L139 37.31H128.78L127.23 43.44ZM130.05 32.45H137.73L134.26 18.86H133.52ZM153.47 43.44V15.56H163.48L168.43 39.86H169.16L174.11 15.56H184.12V43.44H178.89V19.42H178.15L173.25 43.44H164.34L159.43 19.42H158.7V43.44ZM193.44 43.44V15.56H211.83V20.34H198.83V26.99H210.69V31.77H198.83V38.66H212.07V43.44ZM230.87 44Q225.56 44 222.46 41.11Q219.35 38.22 219.35 32.85V26.15Q219.35 20.78 222.46 17.89Q225.56 15 230.87 15Q236.15 15 239.03 17.81Q241.91 20.62 241.91 25.52V25.76H236.6V25.36Q236.6 22.89 235.19 21.29Q233.78 19.7 230.87 19.7Q228.01 19.7 226.38 21.41Q224.74 23.13 224.74 26.07V32.93Q224.74 35.83 226.38 37.57Q228.01 39.3 230.87 39.3Q233.78 39.3 235.19 37.69Q236.6 36.07 236.6 33.64V32.93H241.91V33.48Q241.91 38.38 239.03 41.19Q236.15 44 230.87 44ZM250.25 43.44V15.56H255.64V27.07H266.27V15.56H271.66V43.44H266.27V31.85H255.64V43.44ZM279.02 43.44 286.54 15.56H295.94L303.46 43.44H297.9L296.35 37.31H286.13L284.58 43.44ZM287.4 32.45H295.08L291.61 18.86H290.87ZM310.82 43.44V15.56H321.07L326.75 39.86H327.49V15.56H332.8V43.44H322.55L316.86 19.14H316.13V43.44ZM352.01 44Q349.07 44 346.68 42.71Q344.29 41.41 342.88 38.92Q341.47 36.43 341.47 32.85V26.15Q341.47 20.78 344.57 17.89Q347.68 15 352.99 15Q358.27 15 361.15 17.73Q364.03 20.46 364.03 25.12V25.28H358.71V24.96Q358.71 23.48 358.08 22.29Q357.45 21.09 356.18 20.4Q354.91 19.7 352.99 19.7Q350.13 19.7 348.5 21.41Q346.86 23.13 346.86 26.07V32.93Q346.86 35.83 348.5 37.61Q350.13 39.38 353.07 39.38Q356.02 39.38 357.37 37.87Q358.71 36.35 358.71 34.04V33.64H351.93V29.18H364.03V43.44H359.04V40.77H358.31Q358.02 41.45 357.39 42.21Q356.75 42.96 355.49 43.48Q354.22 44 352.01 44ZM373.1 43.44V15.56H391.49V20.34H378.5V26.99H390.35V31.77H378.5V38.66H391.74V43.44ZM399.67 43.44V15.56H412.09Q414.79 15.56 416.79 16.47Q418.79 17.39 419.9 19.06Q421 20.74 421 23.01V23.48Q421 25.99 419.77 27.55Q418.55 29.1 416.75 29.82V30.54Q418.38 30.62 419.28 31.63Q420.18 32.65 420.18 34.32V43.44H414.79V35.08Q414.79 34.12 414.28 33.52Q413.77 32.93 412.58 32.93H405.06V43.44ZM405.06 28.15H411.52Q413.44 28.15 414.52 27.13Q415.61 26.11 415.61 24.44V24.04Q415.61 22.37 414.54 21.35Q413.48 20.34 411.52 20.34H405.06Z" fill="url(#gc-header-metal-face)" stroke="url(#gc-header-metal-edge)" stroke-width=".37" stroke-linejoin="round"/>
+<path d="M101.28 68Q97.96 68 95.98 66.71Q94 65.41 94 62.93V60.07Q94 57.59 95.98 56.29Q97.96 55 101.28 55Q104.62 55 106.6 56.29Q108.58 57.59 108.58 60.07V62.93Q108.58 65.41 106.6 66.71Q104.62 68 101.28 68ZM101.28 66.66Q103.69 66.66 105.02 65.69Q106.35 64.71 106.35 62.98V60.02Q106.35 58.29 105.02 57.31Q103.69 56.34 101.28 56.34Q98.89 56.34 97.56 57.31Q96.23 58.29 96.23 60.02V62.98Q96.23 64.71 97.56 65.69Q98.89 66.66 101.28 66.66ZM128.02 67.75V56.61H122.05V55.25H136.23V56.61H130.25V67.75ZM154.79 67.75V56.61H148.82V55.25H163V56.61H157.02V67.75Z" fill="url(#gc-header-ott-face)"/>
+<path d="M179 62H419" fill="none" stroke="url(#gc-header-brand-rule)" stroke-width="1.4"/>
+</svg>
+    <?php else:?><span class="brand-mark" aria-hidden="true"></span><span><?=gv_e($site)?></span><?php endif;?></a>
     <nav class="nav" aria-label="Catalog">
         <a class="<?=$isHome?'active':''?>" href="<?=gv_link()?>" <?=$isHome?'aria-current="page"':''?>>Home</a>
         <a class="<?=!$isHome&&!$multiSearch&&$view==='catalog'&&$type==='movie'?'active':''?>" href="<?=gv_link(['type'=>'movie'])?>">Movies</a>
@@ -2637,7 +3522,91 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
     <?php foreach($allAddons as $a):?>
     <div class="addon-row"><div><strong><?=gv_e($a['name'])?></strong><div class="small muted"><?=gv_e(implode(' · ',json_decode($a['types'],true)?:[]))?></div><span class="state <?=((int)$a['enabled']?'':'off')?>"><?=((int)$a['enabled']?'Enabled':'Disabled')?></span></div><div class="btn-row"><a class="btn secondary" href="<?=gv_link(['view'=>'admin','edit'=>(int)$a['id']])?>#admin-addons">Edit</a><form method="post" class="mini"><input type="hidden" name="csrf" value="<?=gv_csrf()?>"><input type="hidden" name="action" value="addon_delete"><input type="hidden" name="addon_id" value="<?=(int)$a['id']?>"><label class="check"><input type="checkbox" name="confirm_delete" value="1" required>Confirm</label><button class="btn danger" type="submit">Remove</button></form></div></div>
     <?php endforeach;?></section>
-</div></section><section id="admin-export" class="gc-admin-section">    <section class="card"><h2>Complete VOD M3U</h2><form method="post"><input type="hidden" name="csrf" value="<?=gv_csrf()?>"><input type="hidden" name="action" value="export_m3u"><button class="btn" type="submit">Download Cached VOD M3U</button></form><p>Cached entries: <?= (int)$db->query("SELECT COUNT(*) FROM vod_export_index i WHERE i.addon_id=0 OR EXISTS (SELECT 1 FROM addons a WHERE a.id=i.addon_id AND a.enabled=1)")->fetchColumn() ?>. Browsing catalogs and opening series builds this index automatically. Export does not contact providers.</p></section></section><section id="admin-diagnostics" class="gc-admin-section">    <section class="card"><h2>Catalog Diagnostics</h2><p class="muted">Latest 100 catalog failures. Provider secrets are excluded. Reproduce a catalog error, then refresh this admin page.</p>
+</div></section><section id="admin-export" class="gc-admin-section">    <section class="card"><h2>Complete VOD M3U</h2><form method="post"><input type="hidden" name="csrf" value="<?=gv_csrf()?>"><input type="hidden" name="action" value="export_m3u"><button class="btn" type="submit">Download Cached VOD M3U</button></form><p>Cached entries: <?= (int)$db->query("SELECT COUNT(*) FROM vod_export_index i WHERE i.addon_id=0 OR EXISTS (SELECT 1 FROM addons a WHERE a.id=i.addon_id AND a.enabled=1)")->fetchColumn() ?>. Use Full Catalog Sync below to populate this index without visiting titles. Export does not contact providers.</p></section>
+<section class="card" id="gv-sync-panel" data-endpoint="<?=gv_link(['view'=>'admin'])?>" data-csrf="<?=gv_csrf()?>">
+    <h2>Full Add-on Catalog Sync</h2>
+    <p class="help">Index all discoverable titles and individual episodes from your enabled, authorized add-ons without opening their pages. No cron, VPS or video downloads required. Keep this Admin tab open while syncing; progress is saved if you close it.</p>
+    <div class="form-grid">
+        <label class="check"><input type="checkbox" id="gv-sync-auto" <?=gv_get($db,'vod_sync_auto','0')==='1'?'checked':''?>>Repeat synchronization automatically while Admin is open</label>
+        <label class="field">Refresh interval<select id="gv-sync-interval"><?php foreach([3600=>'1 hour',21600=>'6 hours',43200=>'12 hours',86400=>'24 hours'] as $sec=>$label):?><option value="<?=$sec?>" <?=(int)gv_get($db,'vod_sync_interval','21600')===$sec?'selected':''?>><?=gv_e($label)?></option><?php endforeach;?></select></label>
+    </div>
+    <div class="form-actions"><button class="btn" type="button" id="gv-sync-start">Synchronize All Add-ons</button><button class="btn secondary" type="button" id="gv-sync-pause">Pause</button><button class="btn secondary" type="button" id="gv-sync-save">Save schedule</button></div>
+    <div class="gc-admin-stats">
+        <div class="card"><span>Cached M3U entries</span><strong id="gv-sync-indexed">—</strong></div>
+        <div class="card"><span>Jobs completed</span><strong id="gv-sync-done">—</strong></div>
+        <div class="card"><span>Jobs remaining</span><strong id="gv-sync-pending">—</strong></div>
+        <div class="card"><span>Failed / limited</span><strong id="gv-sync-errors">—</strong></div>
+    </div>
+    <p><strong id="gv-sync-state" role="status" aria-live="polite">Loading synchronization status…</strong></p>
+    <progress id="gv-sync-progress" max="1" value="0" aria-label="Discovered synchronization jobs completed"></progress>
+    <p class="help" id="gv-sync-last"></p>
+    <p class="help">Totals may increase as catalogs and episodes are discovered. Stream-only add-ons cannot enumerate a full library. Sync preserves existing cached entries; playback availability is resolved by your existing M3U gateway on demand.</p>
+    <ul id="gv-sync-issues" class="help"></ul>
+</section>
+<script nonce="<?=gv_e($nonce)?>">
+(()=>{
+    const panel=document.getElementById('gv-sync-panel');if(!panel)return;
+    const el=id=>document.getElementById('gv-sync-'+id);
+    let state=null,working=false,timer=null,stopped=false;
+    const fmt=n=>Number(n||0).toLocaleString();
+    function render(s){
+        state=s;
+        el('indexed').textContent=fmt(s.indexed);
+        el('done').textContent=fmt(s.done);
+        el('pending').textContent=fmt(s.pending);
+        el('errors').textContent=fmt(s.failed)+' / '+fmt(s.limited);
+        el('progress').max=Math.max(1,s.total);
+        el('progress').value=s.done+s.failed+s.limited;
+        el('start').textContent=s.state==='paused'?'Resume Synchronization':s.state==='running'?'Synchronization running':'Synchronize All Add-ons';
+        el('start').disabled=working||s.state==='running';
+        el('pause').disabled=working||s.state!=='running';
+        el('state').textContent=s.state==='running'?'Synchronizing discoverable content…':s.state==='paused'?'Paused — progress saved':s.state==='complete'?(s.failed||s.limited?'Finished with reported limitations or failures':'Synchronization complete'):'Ready to synchronize';
+        el('last').textContent=(s.finished?'Last completed: '+new Date(s.finished*1000).toLocaleString()+'. ':'')+(s.auto?'Automatic repeat enabled (Admin tab must remain open).':'Automatic repeat disabled.');
+        const issues=el('issues');issues.replaceChildren();
+        for(const r of s.recent||[]){const li=document.createElement('li');li.textContent=r.addon+' · '+r.kind+' · '+r.detail;issues.append(li);}
+    }
+    function schedule(){
+        clearTimeout(timer);if(stopped||!state)return;
+        if(state.state==='running')timer=setTimeout(()=>request('tick'),1200);
+        else if(state.auto&&state.state!=='paused'){
+            const wait=state.next?Math.max(1200,Math.min(60000,state.next*1000-Date.now())):1200;
+            timer=setTimeout(()=>request('tick'),wait);
+        }else timer=setTimeout(()=>request('status'),60000);
+    }
+    async function request(cmd){
+        if(working||stopped)return;
+        clearTimeout(timer);working=true;
+        el('start').disabled=true;el('pause').disabled=true;el('save').disabled=true;
+        try{
+            const body=new URLSearchParams({action:'vod_sync',csrf:panel.dataset.csrf,command:cmd});
+            if(cmd==='configure'){body.set('auto',el('auto').checked?'1':'0');body.set('interval',el('interval').value);}
+            const res=await fetch(panel.dataset.endpoint,{method:'POST',credentials:'same-origin',cache:'no-store',body});
+            const data=await res.json();
+            if(!res.ok||!data.ok)throw new Error(data.error||'Request failed');
+            const initial=state===null;
+            working=false;render(data.status);
+            if(initial){el('auto').checked=state.auto;el('interval').value=String(state.interval);}
+            if(data.busy&&(cmd==='start'||cmd==='pause'||cmd==='configure')){
+                el('state').textContent='Another sync batch is active. Retrying your request…';
+                timer=setTimeout(()=>request(cmd),1500);return;
+            }
+            schedule();
+        }catch(e){
+            working=false;el('state').textContent='Sync request interrupted. '+(e.message||'Reload Admin to resume.');
+            el('start').disabled=false;el('pause').disabled=false;
+            timer=setTimeout(()=>request('status'),15000);
+        }finally{el('save').disabled=false;}
+    }
+    el('start').addEventListener('click',()=>request('start'));
+    el('pause').addEventListener('click',()=>request('pause'));
+    el('save').addEventListener('click',()=>request('configure'));
+    window.addEventListener('pagehide',()=>{stopped=true;clearTimeout(timer);});
+    window.addEventListener('pageshow',e=>{if(e.persisted){stopped=false;request('status');}});
+    request('status');
+})();
+</script>
+
+</section><section id="admin-diagnostics" class="gc-admin-section">    <section class="card"><h2>Catalog Diagnostics</h2><p class="muted">Latest 100 catalog failures. Provider secrets are excluded. Reproduce a catalog error, then refresh this admin page.</p>
     <?php $diagnosticRows=$db->query('SELECT d.*,a.name AS addon_name FROM catalog_diagnostics d LEFT JOIN addons a ON a.id=d.addon_id ORDER BY d.created DESC,d.rowid DESC LIMIT 100')->fetchAll(); ?>
     <?php if(!$diagnosticRows): ?><p>No catalog failures recorded yet.</p><?php endif; ?>
     <?php foreach($diagnosticRows as $diag): ?><div class="addon-row"><div><strong><?=gv_e($diag['ref'])?> — <?=gv_e($diag['addon_name']??('Add-on #'.$diag['addon_id']))?></strong><div class="small muted"><?=gv_e(gmdate('Y-m-d H:i:s',$diag['created']))?> UTC · Catalog fingerprint <?=gv_e($diag['catalog'])?></div><div><?=gv_e($diag['kind'])?> · <?=gv_e($diag['location'])?></div><div><?=gv_e($diag['detail'])?></div></div></div><?php endforeach; ?></section>
@@ -2708,19 +3677,20 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
 
 <?php elseif($view==='catalogs'):?>
     <div class="section-title catalog-title"><h1><?=gv_e($catalogAddonId?(($catalogGroups[$catalogAddonId]['addon']['menu_name']??'')?:($catalogGroups[$catalogAddonId]['addon']['name']??'Add-on catalogs')):'Add-on catalogs')?></h1></div>
+    <div class="gc-addon-hub">
+    <form class="gc-addon-toolbar" method="get" action="<?=gv_link()?>">
+      <input type="hidden" name="view" value="catalogs"><input type="hidden" name="addon" value="<?=$catalogAddonId?>">
+      <?php if($catalogAddonId):?><input aria-label="Search add-on" name="addon_q" type="search" maxlength="140" value="<?=gv_e($addonQuery)?>" placeholder="Search this add-on"><?php endif;?>
+      <input aria-label="Filter categories" name="catalog_search" type="search" maxlength="140" value="<?=gv_e($catalogSearch)?>" placeholder="Filter categories">
+      <select aria-label="Content type" name="kind"><option value="">All types</option><?php $kinds=[];foreach($catalogGroups as $g)foreach($g['info']['catalogs']??[] as $c)$kinds[$c['type']]=true;foreach(array_keys($kinds) as $k):?><option value="<?=gv_e($k)?>" <?=$catalogKind===$k?'selected':''?>><?=gv_e(ucfirst($k))?></option><?php endforeach;?></select>
+      <button class="btn">Search</button><a class="btn secondary" href="<?=gv_link(['view'=>'catalogs','addon'=>$catalogAddonId])?>">Reset</a>
+    </form>
     <?php if($catalogAddonId&&isset($catalogGroups[$catalogAddonId])):?>
-    <form class="catalog-filter" method="get" action="<?=gv_link()?>"><input type="hidden" name="view" value="catalogs"><input type="hidden" name="addon" value="<?=$catalogAddonId?>"><label class="field">Search this add-on<input name="addon_q" type="search" maxlength="140" value="<?=gv_e($addonQuery)?>"></label><button class="btn">Search</button></form>
     <?php if($addonQuery!==''):?>
     <?php if(!$addonResults):?><p class="muted">No searchable catalogs returned results. Catalogs requiring additional filters can be searched individually below.</p><?php endif;?>
     <?php foreach($addonResults as [$cat,$tiles]):?><section class="catalog-group"><h2><?=gv_e($cat['name'])?></h2><a class="btn secondary" href="<?=gv_link(['view'=>'addon_catalog','addon'=>$catalogAddonId,'catalog'=>$cat['key'],'extra'=>['search'=>$addonQuery]])?>">Open results</a><div class="grid catalog-grid"><?php foreach($tiles as $tile):?><a class="poster-card" href="<?=gv_link(gv_native_target($catalogAddonId,$tile['native_type']??$cat['type'],$tile['id'],$cat['key'],['search'=>$addonQuery]))?>"><div class="poster-image"><?php if($tile['poster']):?><img loading="lazy" referrerpolicy="no-referrer" src="<?=gv_e($tile['poster'])?>" alt=""><?php endif;?></div><span class="poster-title"><?=gv_e($tile['title'])?></span></a><?php endforeach;?></div></section><?php endforeach;?>
     <?php if($addonErrors):?><p class="muted">Some catalogs could not be searched.</p><?php endif;?>
     <?php endif;endif;?>
-    <form class="catalog-filter" method="get" action="<?=gv_link()?>">
-        <input type="hidden" name="view" value="catalogs"><input type="hidden" name="addon" value="<?=$catalogAddonId?>">
-        <label class="field">Filter catalogs<input type="search" name="catalog_search" maxlength="140" value="<?=gv_e($catalogSearch)?>" placeholder="Catalog or add-on name"></label>
-        <label class="field">Type<select name="kind"><option value="">All</option><option value="movie" <?=$catalogKind==='movie'?'selected':''?>>Movies</option><option value="series" <?=$catalogKind==='series'?'selected':''?>>Series</option></select></label>
-        <button class="btn" type="submit">Filter</button>
-    </form>
     <?php $visibleCatalogs=0;foreach($catalogGroups as $addonId=>$group):
         $info=$group['info'];$matches=[];
         foreach($info['catalogs']??[] as $cat){
@@ -2732,16 +3702,28 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
     ?>
     <section class="catalog-group">
         <div class="section-title"><h2><?=gv_e($group['addon']['name'])?></h2><span class="muted small"><?=count($info['catalogs']??[])?> catalogs</span></div>
-        <?php if($matches):?><div class="addon-catalog-grid">
-            <?php foreach($matches as $cat):$visibleCatalogs++;?>
-            <a class="catalog-tile" href="<?=gv_link(['view'=>'addon_catalog','addon'=>$addonId,'catalog'=>$cat['key']])?>"><strong><?=gv_e($cat['name'])?></strong><span><?=gv_e(ucfirst($cat['type']))?></span></a>
-            <?php endforeach;?>
-        </div><?php elseif($admin&&(!empty($info['configurationRequired'])||!empty($info['error']))):?><p class="muted"><?=gv_e($info['error']?:'Configure the add-on and save its generated manifest URL.')?></p>
+        <?php if($matches):?><nav class="gc-addon-tabs" aria-label="Categories">
+            <?php foreach($matches as $cat):?><a href="#gc-cat-<?=$addonId?>-<?=gv_e($cat['key'])?>"><?=gv_e($cat['name'])?></a><?php endforeach;?>
+        </nav>
+        <?php foreach($matches as $cat):$visibleCatalogs++;$open=gv_url(['view'=>'addon_catalog','addon'=>$addonId,'catalog'=>$cat['key']]);?>
+        <section class="gc-addon-shelf" id="gc-cat-<?=$addonId?>-<?=gv_e($cat['key'])?>" data-feed="<?=gv_link(['view'=>'addon_feed','addon'=>$addonId,'catalog'=>$cat['key']])?>">
+          <div class="gc-addon-heading"><h3><?=gv_e($cat['name'])?></h3><a class="view-all" href="<?=gv_e($open)?>">View all ›</a></div>
+          <div class="gc-addon-rail" aria-live="polite"><p class="muted">Loading catalog…</p></div>
+        </section><?php endforeach;?>
+        <?php elseif($admin&&(!empty($info['configurationRequired'])||!empty($info['error']))):?><p class="muted"><?=gv_e($info['error']?:'Configure the add-on and save its generated manifest URL.')?></p>
         <?php else:?><p class="muted">No catalog resources declared.</p><?php endif;?>
     </section>
     <?php endforeach;?>
     <?php if(!$catalogGroups&&!$error):?><div class="card empty">No enabled add-ons. Add one in Admin.</div>
     <?php elseif(!$visibleCatalogs&&($catalogSearch!==''||$catalogKind!=='')):?><div class="card empty">No catalogs match your filter.</div><?php endif;?>
+
+    </div>
+    <script nonce="<?=gv_e($nonce)?>">
+    (()=>{const shelves=[...document.querySelectorAll('.gc-addon-shelf')],queue=[];let active=0;
+    function pump(){while(active<2&&queue.length){const shelf=queue.shift();active++;load(shelf).finally(()=>{active--;pump();});}}
+    async function load(shelf){const rail=shelf.querySelector('.gc-addon-rail');try{const r=await fetch(shelf.dataset.feed,{credentials:'same-origin'});if(!r.ok)throw Error();const d=await r.json();rail.replaceChildren();if(!d.tiles?.length){rail.textContent=d.required?'Choose filters using View all.':'No items currently available.';return;}for(const t of d.tiles){const a=document.createElement('a');a.className='gc-addon-item';a.href=t.url;const art=document.createElement('div');art.className='gc-addon-art';const fallback=document.createElement('span');fallback.textContent=t.title;art.append(fallback);if(t.poster){const img=document.createElement('img');img.loading='lazy';img.referrerPolicy='no-referrer';img.alt='';img.src=t.poster;img.addEventListener('error',()=>img.remove());art.append(img);}const title=document.createElement('strong');title.textContent=t.title;a.append(art,title);if(t.year){const meta=document.createElement('small');meta.textContent=t.year;a.append(meta);}rail.append(a);}}catch(e){rail.textContent='Catalog unavailable. Open View all to retry.';}}
+    if('IntersectionObserver' in window){const observer=new IntersectionObserver(entries=>{for(const e of entries)if(e.isIntersecting){observer.unobserve(e.target);queue.push(e.target);}pump();},{rootMargin:'250px'});shelves.forEach(s=>observer.observe(s));}else{queue.push(...shelves);pump();}})();
+    </script>
 
 <?php elseif($view==='addon_catalog'):?>
     <?php if($selectedCatalog):[$catalogAddon,$descriptor]=$selectedCatalog;?>
@@ -2760,7 +3742,7 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
     <?php elseif($catalogTiles):?><div class="grid catalog-grid">
         <?php foreach($catalogTiles as $tile):
             $target=gv_native_target($catalogAddonId,$tile['native_type']??$descriptor['type'],$tile['id'],$catalogKey,$catalogFilter);
-        ?><a class="poster-card" href="<?=gv_link($target)?>"><div class="poster-image"><?php if($tile['poster']!==''):?><img loading="lazy" referrerpolicy="no-referrer" src="<?=gv_e($tile['poster'])?>" alt="<?=gv_e($tile['title'])?>"><?php else:?><span class="no-poster"><?=gv_e($tile['title'])?></span><?php endif;?></div><span class="poster-title"><?=gv_e($tile['title'])?></span><span class="poster-year"><?=gv_e($tile['year']?:($tile['type']==='tv'?'Series':'Movie'))?></span></a><?php endforeach;?>
+        ?><a class="poster-card" href="<?=gv_link($target)?>"><div class="poster-image"><?php if($tile['poster']!==''):?><img loading="lazy" referrerpolicy="no-referrer" src="<?=gv_e($tile['poster'])?>" alt="<?=gv_e($tile['title'])?>"><?php else:?><span class="no-poster"><?=gv_e($tile['title'])?></span><?php endif;?></div><span class="poster-title"><?=gv_e($tile['title'])?></span><span class="poster-year"><?=gv_e($tile['year']?:ucfirst($tile['native_type']??$descriptor['type']))?></span></a><?php endforeach;?>
     </div><?php elseif(!$error):?><div class="card empty">No titles returned by this catalog.</div><?php endif;?>
     <?php if($catalogCanSkip&&!$catalogMissing&&!$error):
         $navFilter=$catalogFilter;unset($navFilter['skip']);
@@ -2773,7 +3755,15 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
 
 <?php elseif($view==='addon_title'):?>
     <?php if($details&&!$error):?><div class="section-title catalog-title"><h1><?=gv_e(gv_title($details))?></h1></div>
-    <?php if($nativeVideos):?><section class="card"><h2>Choose an episode</h2><?php foreach($nativeVideos as $vid=>$name):?><div class="episode"><h3><?=gv_e($name)?></h3><a class="btn secondary" href="<?=gv_link(array_replace($nativeTarget,['view'=>'watch','video'=>(string)$vid]))?>">Watch</a></div><?php endforeach;?></section><?php endif;?><?php endif;?>
+    <?php if($nativeVideos):?><section class="card gc-episodes" id="gc-episodes" aria-labelledby="gc-episodes-title">
+    <div class="gc-episodes-header"><h2 id="gc-episodes-title">Choose an episode</h2></div>
+    <div class="gc-episode-list"><?php $gcNativeNumber=0;foreach($nativeVideos as $vid=>$name):$gcNativeNumber++;?>
+        <a class="gc-episode-row" href="<?=gv_link(array_replace($nativeTarget,['view'=>'watch','video'=>(string)$vid]))?>" aria-label="<?=gv_e('Play '.$name)?>">
+            <span class="gc-episode-number"><?=gv_e(sprintf('%02d',$gcNativeNumber))?></span>
+            <div class="gc-episode-body"><h3 class="gc-episode-title"><?=gv_e($name)?></h3></div>
+            <span class="gc-episode-play" aria-hidden="true"></span>
+        </a>
+    <?php endforeach;?></div></section><?php endif;?><?php endif;?>
     <a class="btn secondary" href="<?=gv_link($nativeBack)?>">Back to category</a>
 
 <?php elseif($view==='list'):?>
@@ -2782,10 +3772,34 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
     <p class="muted" id="my-list-empty">Save movies and series to find them here.</p>
 
 <?php elseif($view==='title'&&$details):?>
-    <?php $bg=gv_image($details['backdrop_path']??null,'w1280');?>
+    <?php $bg=gv_image($details['backdrop_path']??null,'original');?>
     <section class="hero gc-feature"><?php if($bg!==''):?><img class="hero-art" src="<?=gv_e($bg)?>" alt=""><?php endif;?><div class="hero-body"><div class="gc-label"><?=$type==='tv'?'Series':'Movie'?></div><div class="title-meta"><span><?=gv_e(gv_year($details))?></span><?php if(!empty($details['vote_average'])):?><span>★ <?=gv_e(number_format((float)$details['vote_average'],1))?></span><?php endif;?></div><h1><?=gv_e(gv_title($details))?></h1><div class="genres"><?php foreach((array)($details['genres']??[]) as $g):if(is_array($g)):?><span class="chip"><?=gv_e($g['name']??'')?></span><?php endif;endforeach;?></div><p><?=gv_e(gv_text($details['overview']??'',1200))?></p><div class="btn-row"><?php if(($type==='movie'||$selectedEpisode)&&$error===''):?><a class="btn hero-watch" href="<?=gv_link(['view'=>'watch','type'=>$type,'id'=>$id,'season'=>$season,'episode'=>$episode])?>"><span class="gc-triangle" aria-hidden="true"></span> Watch now</a><?php endif;?><button type="button" class="btn secondary my-list-toggle" data-id="<?=$id?>" data-type="<?=gv_e($type)?>" data-title="<?=gv_e(gv_title($details))?>" data-year="<?=gv_e(gv_year($details))?>" data-image="<?=gv_e(gv_image($details['poster_path']??null))?>" aria-pressed="false">+ My List</button><a class="btn secondary" href="<?=gv_link(['type'=>$type])?>">Back to catalog</a></div></div></section>
-    <?php if($type==='tv'&&$seasons):?><section class="card"><h2>Episodes</h2><div class="season-tabs"><?php foreach($seasons as $s):$n=(int)$s['season_number'];?><a class="btn <?=$n===$season?'':'secondary'?>" href="<?=gv_link(['view'=>'title','type'=>'tv','id'=>$id,'season'=>$n])?>"><?=gv_e($s['name']??('Season '.$n))?></a><?php endforeach;?></div>
-        <?php foreach($episodes as $ep):if(!is_array($ep))continue;$n=(int)($ep['episode_number']??0);if($n<1)continue;$still=gv_image($ep['still_path']??null,'w300');?><div class="episode <?=$n===$episode?'is-selected':''?>"><?php if($still):?><img loading="lazy" src="<?=gv_e($still)?>" alt=""><?php else:?><div class="episode-still"></div><?php endif;?><div><h3><?=gv_e($n.'. '.($ep['name']??'Episode'))?></h3><p><?=gv_e(gv_text($ep['overview']??'',400))?></p></div><a class="btn secondary" href="<?=gv_link(['view'=>'watch','type'=>'tv','id'=>$id,'season'=>$season,'episode'=>$n])?>" <?=$n===$episode?'aria-current="true"':''?>><?=$n===$episode?'Selected':'Watch'?></a></div><?php endforeach;?>
+    <?php if($type==='tv'&&$seasons):?>
+    <section class="card gc-episodes" id="gc-episodes" aria-labelledby="gc-episodes-title">
+        <div class="gc-episodes-header">
+            <h2 id="gc-episodes-title">Episodes</h2>
+            <form class="gc-episode-season-form" method="get" action="<?=gv_link()?>#gc-episodes">
+                <input type="hidden" name="view" value="title"><input type="hidden" name="type" value="tv"><input type="hidden" name="id" value="<?=$id?>">
+                <div class="gc-episode-season"><select id="gc-season-select" name="season" aria-label="Choose season">
+                <?php foreach($seasons as $s):$n=(int)$s['season_number'];?><option value="<?=$n?>" <?=$n===$season?'selected':''?>><?=gv_e($s['name']??($n===0?'Specials':'Season '.$n))?></option><?php endforeach;?>
+                </select></div>
+                <noscript><button class="btn secondary" type="submit">Go</button></noscript>
+            </form>
+        </div>
+        <div class="gc-episode-list">
+        <?php $gcEpisodeRendered=0;foreach($episodes as $ep):if(!is_array($ep))continue;$n=(int)($ep['episode_number']??0);if($n<1)continue;$gcEpisodeRendered++;$still=gv_image($ep['still_path']??null,'w300');$epTitle=gv_text($ep['name']??'Episode',220)?:'Episode';$epOverview=gv_text($ep['overview']??'',400);?>
+            <a class="gc-episode-row<?=$n===$episode?' is-selected':''?><?=$still!==''?' has-art':''?>" href="<?=gv_link(['view'=>'watch','type'=>'tv','id'=>$id,'season'=>$season,'episode'=>$n])?>" <?=$n===$episode?'aria-current="true"':''?> aria-label="<?=gv_e('Play episode '.$n.': '.$epTitle)?>">
+                <span class="gc-episode-number"><?=gv_e(sprintf('%02d',$n))?></span>
+                <?php if($still!==''):?><img class="gc-episode-art" loading="lazy" src="<?=gv_e($still)?>" alt=""><?php endif;?>
+                <div class="gc-episode-body">
+                    <h3 class="gc-episode-title"><?=gv_e($epTitle)?></h3>
+                    <?php if($n===$episode):?><span class="gc-episode-selected">Selected episode</span><?php endif;?>
+                    <?php if($epOverview!==''):?><p class="gc-episode-description"><?=gv_e($epOverview)?></p><?php endif;?>
+                </div>
+                <span class="gc-episode-play" aria-hidden="true"></span>
+            </a>
+        <?php endforeach;if(!$gcEpisodeRendered):?><p class="gc-episode-empty">No episodes available for this season.</p><?php endif;?>
+        </div>
     </section><?php endif;?>
 
 <?php elseif($view==='watch'):?>
@@ -2799,19 +3813,67 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
         <label class="check player-setting"><input type="checkbox" id="player-auto-failover" checked>Auto switch sources</label>
     </div>
     <?php };?>
-    <?php if(!$playerOnly&&$details):?><div class="section-title"><h1 id="gc-watch-title"><?=gv_e(gv_title($details))?></h1><div class="btn-row"><a class="btn secondary" href="<?=$nativeRoute?gv_link(array_replace($nativeTarget,['view'=>'watch','video'=>$nativeVideo,'player_only'=>'1'])):gv_player_link($type,$id,$season,$episode)?>">Open fullscreen player</a><a class="btn secondary" href="<?=$nativeRoute?gv_link(count($nativeVideos)>1?$nativeTarget:$nativeBack):gv_link(['view'=>'title','type'=>$type,'id'=>$id,'season'=>$season,'episode'=>$episode])?>"><?=$nativeRoute?(count($nativeVideos)>1?'Back to episodes':'Back to category'):'Back to title'?></a></div></div>
+    <?php if(!$playerOnly&&$details):?><div class="section-title"><h1 id="gc-watch-title"><?=gv_e(gv_title($details))?></h1><div class="btn-row"><a class="btn secondary" href="<?=$nativeRoute?gv_link(array_replace($nativeTarget,['view'=>'watch','video'=>$nativeVideo,'player_only'=>'1'])):gv_player_link($type,$id,$season,$episode)?>">Open fullscreen player</a><a id="gc-watch-back" class="btn secondary" href="<?=$nativeRoute?gv_link(count($nativeVideos)>1?$nativeTarget:$nativeBack):gv_link(['view'=>'title','type'=>$type,'id'=>$id,'season'=>$season,'episode'=>$episode])?>"><?=$nativeRoute?(count($nativeVideos)>1?'Back to episodes':'Back to category'):'Back to title'?></a></div></div>
     <?php if(!$nativeRoute&&$type==='tv'):?><p class="muted" id="gc-watch-episode">Season <?=$season?> · Episode <?=$episode?> <?=gv_e($selectedEpisode['name']??'')?></p><?php endif;?><?php endif;?>
-    <?php if($streams&&!$error):?><div class="layout <?=$playerOnly?'standalone-layout':''?> <?=$nativeRoute?'native-layout':''?>"><section class="playback-area"><div class="player" id="gc-player-frame" tabindex="0"
+    <?php
+        $watchQuery=$nativeRoute?array_replace($nativeTarget,['view'=>'watch']+($nativeVideo!==''?['video'=>$nativeVideo]:[])):['view'=>'watch','type'=>$type,'id'=>$id,'season'=>$season,'episode'=>$episode];
+        if($playerOnly)$watchQuery['player_only']='1';
+        $sourceQuery=$watchQuery+['gc_sources'=>'1'];
+        $resumeQuery=($_GET['resume']??'')==='1'?['resume'=>'1']:[];
+        $debugQuery=($_GET['gc_debug']??'')==='1'?['gc_debug'=>'1']:[];
+        $stableQuery=$watchQuery+['gc_async'=>'0']+$resumeQuery+$debugQuery;
+        $retryQuery=$watchQuery+['full_search'=>'1']+$resumeQuery+$debugQuery;
+    ?>
+    <?php if($watchShell&&!$error):?><noscript><p class="muted">JavaScript is required for the player. <a href="<?=gv_link($stableQuery)?>">Open the standard playback page</a>.</p></noscript><?php endif;?>
+    <?php if(($streams||$watchShell)&&!$error):?><div class="layout <?=$playerOnly?'standalone-layout':''?> <?=$nativeRoute?'native-layout':''?>"><section class="playback-area"><div class="player<?=$watchShell?' gc-source-searching':''?>" id="gc-player-frame" tabindex="0" <?php if($watchShell):?>data-source-url="<?=gv_link($sourceQuery)?>" data-stable-url="<?=gv_link($stableQuery)?>"<?php endif;?> <?php if($browserWatch):?>data-retry-url="<?=gv_link($retryQuery)?>" data-full-search="<?=$fullSearch?'1':'0'?>"<?php endif;?>
     data-base="<?=gv_e(gv_url())?>" data-addon="<?=(int)($nativeRoute?$catalogAddonId:0)?>"
+    data-runtime-check="<?=$browserWatch&&!$nativeRoute&&$type==='movie'?'1':'0'?>" data-expected-runtime="<?=!$nativeRoute&&$type==='movie'?(int)round((gv_content_runtime($details['runtime']??null)??0)*60):0?>" data-release-year="<?=!$nativeRoute&&$type==='movie'?gv_content_year($details['release_date']??null):0?>"
     data-key="<?=gv_e($nativeRoute?'native:'.$catalogAddonId.':'.hash('sha256',json_encode([$nativeType,$nativeMetaId,$playId],JSON_INVALID_UTF8_SUBSTITUTE)):$type.':'.$id.($type==='tv'?':'.$season.':'.$episode:''))?>"
     data-watch="<?=gv_link($nativeRoute?array_replace($nativeTarget,['view'=>'watch','video'=>$playId]):['view'=>'watch','type'=>$type,'id'=>$id,'season'=>$season,'episode'=>$episode])?>"
     data-name="<?=gv_e(gv_title($details))?>" data-episode="<?=gv_e($nativeRoute?($episodeTitle??''):($type==='tv'?'S'.$season.' E'.$episode:''))?>"
     data-genres="<?=gv_e(implode(',',array_map('intval',array_column((array)($details['genres']??[]),'id'))))?>"
-    data-image="<?=gv_e($nativeRoute?gv_text($meta['background']??$meta['poster']??'',2048):(gv_image($selectedEpisode['still_path']??$details['backdrop_path']??null,'w780')?:gv_image($details['poster_path']??null)))?>" aria-label="Video player"><span id="gc-page-media-title" hidden><?=gv_e($mediaTitle??gv_title($details))?></span><video id="video" controls playsinline preload="none" referrerpolicy="no-referrer"<?php if(($poster=gv_image($details['backdrop_path']??null,'w1280'))!==''):?> poster="<?=gv_e($poster)?>"<?php endif;?>></video>
+    data-image="<?=gv_e($nativeRoute?($watchShell?$nativeCachedPoster:gv_text($meta['background']??$meta['poster']??'',2048)):(gv_image($selectedEpisode['still_path']??$details['backdrop_path']??null,'w780')?:gv_image($details['poster_path']??null)))?>" aria-label="Video player"><span id="gc-page-media-title" hidden><?=gv_e($mediaTitle??gv_title($details))?></span><video id="video" controls playsinline preload="none" referrerpolicy="no-referrer"<?php if(($poster=gv_image($details['backdrop_path']??null,'w1280'))!==''):?> poster="<?=gv_e($poster)?>"<?php endif;?>></video>
 <div id="gc-embed-ui" class="gc-embed-ui" hidden>
     <div class="gc-embed-brand">
         <a class="gc-return" aria-label="Back to title" href="<?=$nativeRoute?gv_link(count($nativeVideos)>1?$nativeTarget:$nativeBack):gv_link(['view'=>'title','type'=>$type,'id'=>$id,'season'=>$season,'episode'=>$episode])?>"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M15 5 8 12l7 7"/></svg></a>
-        <span class="gc-logo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M4 2 22 12 4 22Z"/></svg></span><span class="gc-word"><?=gv_e($site)?></span>
+        <?php if($site==='GameChanger OTT'):?>
+        <svg xmlns="http://www.w3.org/2000/svg" class="gc-premium-lockup" viewBox="0 0 430 82" role="img" aria-label="GameChanger OTT" preserveAspectRatio="xMinYMid meet">
+<title>GameChanger OTT</title>
+<defs>
+ <linearGradient id="gc-metal-face" x1="0" y1="15" x2="0" y2="44" gradientUnits="userSpaceOnUse">
+  <stop offset="0" stop-color="#fff"/><stop offset=".29" stop-color="#f3f4fb"/><stop offset=".49" stop-color="#c0c4d6"/><stop offset=".53" stop-color="#e1e3ee"/><stop offset="1" stop-color="#a7aaba"/>
+ </linearGradient>
+ <linearGradient id="gc-metal-edge" x1="0" y1="14" x2="0" y2="45" gradientUnits="userSpaceOnUse">
+  <stop stop-color="#fff"/><stop offset=".5" stop-color="#dee3f0"/><stop offset="1" stop-color="#79788f"/>
+ </linearGradient>
+ <linearGradient id="gc-purple-left" x1="8" y1="8" x2="26" y2="77" gradientUnits="userSpaceOnUse">
+  <stop stop-color="#f4d9ff"/><stop offset=".25" stop-color="#c98aff"/><stop offset=".63" stop-color="#8f3cfa"/><stop offset="1" stop-color="#6f2bdf"/>
+ </linearGradient>
+ <linearGradient id="gc-purple-top" x1="12" y1="6" x2="75" y2="42" gradientUnits="userSpaceOnUse">
+  <stop stop-color="#f3d6ff"/><stop offset=".35" stop-color="#bb69ff"/><stop offset="1" stop-color="#7633d5"/>
+ </linearGradient>
+ <linearGradient id="gc-purple-bottom" x1="75" y1="41" x2="13" y2="74" gradientUnits="userSpaceOnUse">
+  <stop stop-color="#b765ff"/><stop offset=".44" stop-color="#8a36ed"/><stop offset="1" stop-color="#3d1b82"/>
+ </linearGradient>
+ <linearGradient id="gc-purple-rim" x1="12" y1="7" x2="68" y2="58" gradientUnits="userSpaceOnUse">
+  <stop stop-color="#f5ddff"/><stop offset=".42" stop-color="#bb72ff"/><stop offset="1" stop-color="#6d31cd"/>
+ </linearGradient>
+ <linearGradient id="gc-ott-face" x1="0" y1="55" x2="0" y2="68" gradientUnits="userSpaceOnUse"><stop stop-color="#f0eaff"/><stop offset="1" stop-color="#b7abc9"/></linearGradient>
+ <linearGradient id="gc-brand-rule"><stop stop-color="#a959f3" stop-opacity=".75"/><stop offset=".62" stop-color="#cda6f3" stop-opacity=".3"/><stop offset="1" stop-color="#cda6f3" stop-opacity="0"/></linearGradient>
+</defs>
+<!-- Three independently shaded faces form a continuous faceted play emblem. -->
+<path d="M11 10 76 44 11 80Z M25 29V58L52 44Z" fill="#190b39" fill-rule="evenodd" transform="translate(1 1)"/>
+<path d="M11 5 23 23 23 55 11 75Z" fill="url(#gc-purple-left)"/>
+<path d="M11 5 78 41 55 41 23 23Z" fill="url(#gc-purple-top)"/>
+<path d="M78 41 11 75 23 55 55 41Z" fill="url(#gc-purple-bottom)"/>
+<path d="M11 5 78 41 11 75Z M23 23V55L55 41Z" fill="none" stroke="url(#gc-purple-rim)" stroke-width="1.2" stroke-linejoin="round"/>
+<path d="M13 8 74 41M13 72V9M25 26 54 41" fill="none" stroke="#f5ddff" stroke-opacity=".47" stroke-width=".8" stroke-linecap="round"/>
+<path d="M102.54 44Q99.6 44 97.21 42.71Q94.82 41.41 93.41 38.92Q92 36.43 92 32.85V26.15Q92 20.78 95.11 17.89Q98.21 15 103.53 15Q108.8 15 111.68 17.73Q114.56 20.46 114.56 25.12V25.28H109.25V24.96Q109.25 23.48 108.61 22.29Q107.98 21.09 106.71 20.4Q105.45 19.7 103.53 19.7Q100.66 19.7 99.03 21.41Q97.39 23.13 97.39 26.07V32.93Q97.39 35.83 99.03 37.61Q100.66 39.38 103.61 39.38Q106.55 39.38 107.9 37.87Q109.25 36.35 109.25 34.04V33.64H102.46V29.18H114.56V43.44H109.57V40.77H108.84Q108.55 41.45 107.92 42.21Q107.29 42.96 106.02 43.48Q104.75 44 102.54 44ZM121.67 43.44 129.19 15.56H138.59L146.11 43.44H140.55L139 37.31H128.78L127.23 43.44ZM130.05 32.45H137.73L134.26 18.86H133.52ZM153.47 43.44V15.56H163.48L168.43 39.86H169.16L174.11 15.56H184.12V43.44H178.89V19.42H178.15L173.25 43.44H164.34L159.43 19.42H158.7V43.44ZM193.44 43.44V15.56H211.83V20.34H198.83V26.99H210.69V31.77H198.83V38.66H212.07V43.44ZM230.87 44Q225.56 44 222.46 41.11Q219.35 38.22 219.35 32.85V26.15Q219.35 20.78 222.46 17.89Q225.56 15 230.87 15Q236.15 15 239.03 17.81Q241.91 20.62 241.91 25.52V25.76H236.6V25.36Q236.6 22.89 235.19 21.29Q233.78 19.7 230.87 19.7Q228.01 19.7 226.38 21.41Q224.74 23.13 224.74 26.07V32.93Q224.74 35.83 226.38 37.57Q228.01 39.3 230.87 39.3Q233.78 39.3 235.19 37.69Q236.6 36.07 236.6 33.64V32.93H241.91V33.48Q241.91 38.38 239.03 41.19Q236.15 44 230.87 44ZM250.25 43.44V15.56H255.64V27.07H266.27V15.56H271.66V43.44H266.27V31.85H255.64V43.44ZM279.02 43.44 286.54 15.56H295.94L303.46 43.44H297.9L296.35 37.31H286.13L284.58 43.44ZM287.4 32.45H295.08L291.61 18.86H290.87ZM310.82 43.44V15.56H321.07L326.75 39.86H327.49V15.56H332.8V43.44H322.55L316.86 19.14H316.13V43.44ZM352.01 44Q349.07 44 346.68 42.71Q344.29 41.41 342.88 38.92Q341.47 36.43 341.47 32.85V26.15Q341.47 20.78 344.57 17.89Q347.68 15 352.99 15Q358.27 15 361.15 17.73Q364.03 20.46 364.03 25.12V25.28H358.71V24.96Q358.71 23.48 358.08 22.29Q357.45 21.09 356.18 20.4Q354.91 19.7 352.99 19.7Q350.13 19.7 348.5 21.41Q346.86 23.13 346.86 26.07V32.93Q346.86 35.83 348.5 37.61Q350.13 39.38 353.07 39.38Q356.02 39.38 357.37 37.87Q358.71 36.35 358.71 34.04V33.64H351.93V29.18H364.03V43.44H359.04V40.77H358.31Q358.02 41.45 357.39 42.21Q356.75 42.96 355.49 43.48Q354.22 44 352.01 44ZM373.1 43.44V15.56H391.49V20.34H378.5V26.99H390.35V31.77H378.5V38.66H391.74V43.44ZM399.67 43.44V15.56H412.09Q414.79 15.56 416.79 16.47Q418.79 17.39 419.9 19.06Q421 20.74 421 23.01V23.48Q421 25.99 419.77 27.55Q418.55 29.1 416.75 29.82V30.54Q418.38 30.62 419.28 31.63Q420.18 32.65 420.18 34.32V43.44H414.79V35.08Q414.79 34.12 414.28 33.52Q413.77 32.93 412.58 32.93H405.06V43.44ZM405.06 28.15H411.52Q413.44 28.15 414.52 27.13Q415.61 26.11 415.61 24.44V24.04Q415.61 22.37 414.54 21.35Q413.48 20.34 411.52 20.34H405.06Z" fill="#191a2b" stroke="#101121" stroke-width="1.35" transform="translate(0 1.6)"/>
+<path d="M102.54 44Q99.6 44 97.21 42.71Q94.82 41.41 93.41 38.92Q92 36.43 92 32.85V26.15Q92 20.78 95.11 17.89Q98.21 15 103.53 15Q108.8 15 111.68 17.73Q114.56 20.46 114.56 25.12V25.28H109.25V24.96Q109.25 23.48 108.61 22.29Q107.98 21.09 106.71 20.4Q105.45 19.7 103.53 19.7Q100.66 19.7 99.03 21.41Q97.39 23.13 97.39 26.07V32.93Q97.39 35.83 99.03 37.61Q100.66 39.38 103.61 39.38Q106.55 39.38 107.9 37.87Q109.25 36.35 109.25 34.04V33.64H102.46V29.18H114.56V43.44H109.57V40.77H108.84Q108.55 41.45 107.92 42.21Q107.29 42.96 106.02 43.48Q104.75 44 102.54 44ZM121.67 43.44 129.19 15.56H138.59L146.11 43.44H140.55L139 37.31H128.78L127.23 43.44ZM130.05 32.45H137.73L134.26 18.86H133.52ZM153.47 43.44V15.56H163.48L168.43 39.86H169.16L174.11 15.56H184.12V43.44H178.89V19.42H178.15L173.25 43.44H164.34L159.43 19.42H158.7V43.44ZM193.44 43.44V15.56H211.83V20.34H198.83V26.99H210.69V31.77H198.83V38.66H212.07V43.44ZM230.87 44Q225.56 44 222.46 41.11Q219.35 38.22 219.35 32.85V26.15Q219.35 20.78 222.46 17.89Q225.56 15 230.87 15Q236.15 15 239.03 17.81Q241.91 20.62 241.91 25.52V25.76H236.6V25.36Q236.6 22.89 235.19 21.29Q233.78 19.7 230.87 19.7Q228.01 19.7 226.38 21.41Q224.74 23.13 224.74 26.07V32.93Q224.74 35.83 226.38 37.57Q228.01 39.3 230.87 39.3Q233.78 39.3 235.19 37.69Q236.6 36.07 236.6 33.64V32.93H241.91V33.48Q241.91 38.38 239.03 41.19Q236.15 44 230.87 44ZM250.25 43.44V15.56H255.64V27.07H266.27V15.56H271.66V43.44H266.27V31.85H255.64V43.44ZM279.02 43.44 286.54 15.56H295.94L303.46 43.44H297.9L296.35 37.31H286.13L284.58 43.44ZM287.4 32.45H295.08L291.61 18.86H290.87ZM310.82 43.44V15.56H321.07L326.75 39.86H327.49V15.56H332.8V43.44H322.55L316.86 19.14H316.13V43.44ZM352.01 44Q349.07 44 346.68 42.71Q344.29 41.41 342.88 38.92Q341.47 36.43 341.47 32.85V26.15Q341.47 20.78 344.57 17.89Q347.68 15 352.99 15Q358.27 15 361.15 17.73Q364.03 20.46 364.03 25.12V25.28H358.71V24.96Q358.71 23.48 358.08 22.29Q357.45 21.09 356.18 20.4Q354.91 19.7 352.99 19.7Q350.13 19.7 348.5 21.41Q346.86 23.13 346.86 26.07V32.93Q346.86 35.83 348.5 37.61Q350.13 39.38 353.07 39.38Q356.02 39.38 357.37 37.87Q358.71 36.35 358.71 34.04V33.64H351.93V29.18H364.03V43.44H359.04V40.77H358.31Q358.02 41.45 357.39 42.21Q356.75 42.96 355.49 43.48Q354.22 44 352.01 44ZM373.1 43.44V15.56H391.49V20.34H378.5V26.99H390.35V31.77H378.5V38.66H391.74V43.44ZM399.67 43.44V15.56H412.09Q414.79 15.56 416.79 16.47Q418.79 17.39 419.9 19.06Q421 20.74 421 23.01V23.48Q421 25.99 419.77 27.55Q418.55 29.1 416.75 29.82V30.54Q418.38 30.62 419.28 31.63Q420.18 32.65 420.18 34.32V43.44H414.79V35.08Q414.79 34.12 414.28 33.52Q413.77 32.93 412.58 32.93H405.06V43.44ZM405.06 28.15H411.52Q413.44 28.15 414.52 27.13Q415.61 26.11 415.61 24.44V24.04Q415.61 22.37 414.54 21.35Q413.48 20.34 411.52 20.34H405.06Z" fill="url(#gc-metal-face)" stroke="url(#gc-metal-edge)" stroke-width=".37" stroke-linejoin="round"/>
+<path d="M101.28 68Q97.96 68 95.98 66.71Q94 65.41 94 62.93V60.07Q94 57.59 95.98 56.29Q97.96 55 101.28 55Q104.62 55 106.6 56.29Q108.58 57.59 108.58 60.07V62.93Q108.58 65.41 106.6 66.71Q104.62 68 101.28 68ZM101.28 66.66Q103.69 66.66 105.02 65.69Q106.35 64.71 106.35 62.98V60.02Q106.35 58.29 105.02 57.31Q103.69 56.34 101.28 56.34Q98.89 56.34 97.56 57.31Q96.23 58.29 96.23 60.02V62.98Q96.23 64.71 97.56 65.69Q98.89 66.66 101.28 66.66ZM128.02 67.75V56.61H122.05V55.25H136.23V56.61H130.25V67.75ZM154.79 67.75V56.61H148.82V55.25H163V56.61H157.02V67.75Z" fill="url(#gc-ott-face)"/>
+<path d="M179 62H419" fill="none" stroke="url(#gc-brand-rule)" stroke-width="1.4"/>
+</svg>
+        <?php else:?><span class="gc-logo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M4 2.5 21 12 4 21.5Z"/></svg></span><span class="gc-word"><?=gv_e($site)?></span><?php endif;?>
         <time id="gc-embed-clock"></time>
     </div>
     <div id="gc-transport" hidden>
@@ -2826,14 +3888,26 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
         $gcGenre=$details['genres'][0]??'';
         $gcGenre=gv_text(is_array($gcGenre)?($gcGenre['name']??''):$gcGenre);
         if($gcGenre!=='')$gcInfo[]=$gcGenre;
+        $gcNowPoster=$nativeRoute?($watchShell?$nativeCachedPoster:gv_catalog_poster($meta['poster']??'')):gv_image($details['poster_path']??null,'w185');
     ?>
     <div class="gc-now">
+        <?php if($gcNowPoster!==''):?><img class="gc-now-poster" src="<?=gv_e($gcNowPoster)?>" width="64" height="96" decoding="async" referrerpolicy="no-referrer" alt=""><?php endif;?>
+        <div class="gc-now-copy">
         <div class="gc-kicker">Now playing</div>
         <div class="gc-title"><?=gv_e($mediaTitle??gv_title($details))?></div>
-        <div class="gc-facts"><?php foreach($gcInfo as $fact):?><span><?=gv_e($fact)?></span><?php endforeach;?><span id="gc-embed-runtime" hidden></span><b id="gc-embed-resolution" hidden></b><b id="gc-embed-hdr" hidden>HDR</b></div>
+        <div class="gc-facts"><?php foreach($gcInfo as $fact):?><span data-gc-fact><?=gv_e($fact)?></span><?php endforeach;?><span id="gc-embed-runtime" hidden></span><b id="gc-embed-resolution" hidden></b><b id="gc-embed-hdr" hidden>HDR</b></div>
+        </div>
     </div>
+    <div id="gc-embed-cast-state" role="status" aria-live="polite" hidden></div>
     <div id="gc-embed-center" class="gc-embed-center">
-        <div id="gc-embed-spinner" class="gc-embed-spinner" aria-hidden="true"><span class="gc-embed-wheel-track"></span><span class="gc-embed-wheel-number"><strong id="gc-embed-wheel-count">1 / <?=count($streams)?></strong><small>Connecting to source</small></span></div>
+        <div id="gc-embed-spinner" class="gc-embed-spinner" aria-hidden="true">
+            <svg class="gc-embed-wheel-track" viewBox="0 0 120 120" fill="none" focusable="false">
+                <defs><linearGradient id="gc-embed-ring-gradient" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#9333ea"/><stop offset="100%" stop-color="#dab6ff"/></linearGradient></defs>
+                <circle cx="60" cy="60" r="58.5" stroke="#ffffff" stroke-opacity=".15" stroke-width="1.7"/>
+                <circle class="gc-embed-wheel-arc" cx="60" cy="60" r="58.5" pathLength="100" stroke="url(#gc-embed-ring-gradient)" stroke-width="2" stroke-linecap="round" stroke-dasharray="25 75"/>
+            </svg>
+            <span class="gc-embed-wheel-number"><strong id="gc-embed-wheel-count"><?=count($streams)?sprintf('01 / %02d',count($streams)):'…'?></strong><small id="gc-embed-wheel-label"><?=count($streams)?'Connecting to source':'Finding sources'?></small></span>
+        </div>
         <span id="gc-embed-message" class="gc-embed-message">Loading video…</span>
         <button type="button" id="gc-embed-action" hidden>Play</button>
     </div>
@@ -2850,7 +3924,7 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
             <button type="button" id="gc-embed-settings-button" title="Playback settings" aria-label="Playback settings" aria-expanded="false" aria-controls="gc-embed-settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M10 2h4l.6 2.5 2 .9L19 4.1l2 3.5-1.8 1.8.3 2.4 2.5 1-1 4-2.6-.1-1.6 1.8.4 2.4-3.8 1.1-1.4-2-1.4 2-3.8-1.1.4-2.4-1.6-1.8-2.6.1-1-4 2.5-1 .3-2.4L3 7.6l2-3.5 2.4 1.3 2-.9Z"/><circle cx="12" cy="12" r="3.4"/></svg></button>
             <button type="button" id="gc-embed-download" title="Download current video" aria-label="Download current video"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M12 2v13m-5-5 5 5 5-5M3 15v5h18v-5"/></svg></button>
             <button type="button" id="gc-embed-external" title="Open in external player" aria-label="Open in external player"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M13 4H4v16h16v-9M11 13 21 3m-6 0h6v6"/></svg></button>
-            <button type="button" id="gc-embed-cast" title="Cast video to TV" aria-label="Cast video to TV"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M2 7V4h20v16h-7M2 11a9 9 0 0 1 9 9M2 15a5 5 0 0 1 5 5M2 19v1h1"/></svg></button>
+            <button type="button" id="gc-embed-cast" title="Cast video to TV" aria-label="Cast video to TV" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M2 7V4h20v16h-7M2 11a9 9 0 0 1 9 9M2 15a5 5 0 0 1 5 5M2 19v1h1"/></svg></button>
             <button type="button" id="gc-embed-fullscreen" title="Fullscreen" aria-label="Fullscreen"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6"/></svg></button>
         </div>
         <div class="gc-embed-settings" id="gc-embed-settings" hidden>
@@ -2858,27 +3932,40 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
             <label id="gc-embed-source-row" hidden>Language <select id="gc-embed-source" aria-label="Source language"></select></label>
             <label id="gc-embed-quality-row" hidden>Quality <select id="gc-embed-quality" aria-label="Video quality"></select></label>
             <label id="gc-embed-audio-row" hidden>Audio <select id="gc-embed-audio" aria-label="Audio track"></select></label>
-            <label id="gc-embed-captions-row" hidden>Subtitles <select id="gc-embed-captions" aria-label="Subtitles"></select></label>
+            <label id="gc-embed-captions-row" hidden>Subtitles <select id="gc-embed-captions" aria-label="Subtitles"></select><button type="button" id="gc-embed-subtitle-import">Load subtitle file</button><input type="file" id="gc-embed-subtitle-file" accept=".srt,.vtt" hidden></label>
             <div id="gc-embed-external-row" hidden><button type="button" id="gc-embed-vlc">Open in VLC</button><button type="button" id="gc-embed-m3u">Download M3U</button><button type="button" id="gc-embed-copy-url">Copy Video URL</button><input id="gc-embed-external-url" readonly aria-label="Video URL" style="width:100%;margin-top:6px"><small id="gc-embed-external-status" role="status">Open the named M3U playlist in VLC to retain the title. Raw URLs may display the ticket instead.</small></div>
             <label id="gc-embed-speed-row">Speed <select id="gc-embed-speed" aria-label="Playback speed"><option value="0.5">0.5×</option><option value="0.75">0.75×</option><option value="1" selected>Normal</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label>
         </div>
     </div>
 </div>
 </div>
-    <?php if(!$playerOnly)$playerControls();?><p class="muted small" id="player-status" data-silent="<?=$playerOnly?'1':'0'?>" role="status" aria-live="polite">Selecting English-first compatible source…</p></section>
+    <?php if(!$playerOnly)$playerControls();?><p class="muted small" id="player-status" data-silent="<?=$playerOnly?'1':'0'?>" role="status" aria-live="polite">Selecting English-first compatible source…</p>
+    </section>
     <div class="standalone-source-data" hidden aria-hidden="true"><?php if($playerOnly)$playerControls();?>
-        <?php foreach($streams as $source):?><button type="button" class="btn secondary play-source" data-hdr="<?=preg_match('/\bHDR(?:10)?\b/i',($source['label']??'').' '.($source['detail']??''))?1:0?>" data-url="<?=gv_e($source['url'])?>" data-playback-url="<?=gv_e($source['playbackUrl']??$source['url'])?>" data-external-url="<?=gv_e($source['externalUrl']??'')?>" data-external-error="<?=gv_e($source['externalError']??'')?>" data-direct-allowed="<?=!empty($source['directAllowed'])?'1':'0'?>" data-mime="<?=gv_e($source['mime']??'')?>" data-language="<?=gv_e($source['language']??'Unknown')?>" aria-pressed="false">Play</button><?php endforeach;?>
+        <?php foreach($streams as $source):?><button type="button" class="btn secondary play-source" data-hdr="<?=preg_match('/\bHDR(?:10)?\b/i',($source['label']??'').' '.($source['detail']??''))?1:0?>" data-url="<?=gv_e($source['url'])?>" data-playback-url="<?=gv_e($source['playbackUrl']??$source['url'])?>" data-external-url="<?=gv_e($source['externalUrl']??'')?>" data-download-url="<?=gv_e($source['downloadUrl']??'')?>" data-external-error="<?=gv_e($source['externalError']??'')?>" data-direct-allowed="<?=!empty($source['directAllowed'])?'1':'0'?>" data-mime="<?=gv_e($source['mime']??'')?>" data-language="<?=gv_e($source['language']??'Unknown')?>" data-provider-id="<?=(int)($source['providerId']??0)?>" data-match-status="<?=gv_e($source['matchStatus']??'native')?>" data-provider-name="<?=gv_e(gv_text(preg_replace('~https?://\S+~i','[URL hidden]',(string)($source['provider']??''))??'',80))?>" data-source-fingerprint="<?=gv_e(substr(hash('sha256',(string)$source['url']),0,12))?>" aria-pressed="false">Play</button><?php endforeach;?>
     </div>
     <?php if(!$playerOnly)$recommendationPanel();?></div>
     <?php elseif(!$error):?>
         <?php if(!$playerOnly):?><div class="layout <?=$nativeRoute?'native-layout':''?>"><?php endif;?>
-        <div class="card empty">No supported direct media source could be selected.<?=$admin?' See provider diagnostics below.':''?></div>
-        <?php if($admin):?><details class="card" open><summary>Provider diagnostics</summary><?php if(!$warnings):?><p>No enabled provider produced a stream lookup.</p><?php endif;?><?php foreach($warnings as $warning):?><p class="small"><?=gv_e($warning)?></p><?php endforeach;?></details><?php endif;?>
+        <div class="card empty"><?=$type==='movie'&&!$nativeRoute?'No source with matching movie title and release year was confirmed.':'No supported direct media source could be selected.'?> <a class="btn secondary" href="<?=gv_link($retryQuery)?>">Retry playback</a></div>
         <?php if(!$playerOnly):$recommendationPanel();?></div><?php endif;?>
     <?php endif;?>
 <?php endif;?>
 </main>
 <?php if(!$playerOnly):?><footer class="footer">Copyright © 2026 IPTVNETWORKING GAMECHANGER - OTT. All rights reserved. Metadata: <a href="https://www.themoviedb.org/" target="_blank" rel="noopener noreferrer">TMDB</a>.</footer><?php endif;?>
+<script nonce="<?=gv_e($nonce)?>">
+(()=>{
+    const panel=document.getElementById('gc-episodes');
+    if(!panel)return;
+    const select=document.getElementById('gc-season-select');
+    if(select)select.addEventListener('change',()=>{const form=select.form;if(typeof form.requestSubmit==='function')form.requestSubmit();else form.submit();});
+    for(const image of panel.querySelectorAll('.gc-episode-art')){
+        const fallback=()=>{const row=image.closest('.gc-episode-row');if(row)row.classList.remove('has-art');image.remove();};
+        image.addEventListener('error',fallback,{once:true});
+        if(image.complete&&image.naturalWidth===0)fallback();
+    }
+})();
+</script>
 <script nonce="<?=gv_e($nonce)?>">
 (()=>{
     const frame=document.getElementById('gc-player-frame'),hub=document.getElementById('gc-hub');
@@ -2895,14 +3982,18 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
         if(saved&&new URL(location.href).searchParams.get('resume')==='1')frame.dataset.start=String(saved.seconds);
         let stamp=0,engaged=false;
         video.addEventListener('playing',()=>engaged=true);
-        function record(){
-            if(!engaged||!Number.isFinite(video.duration)||video.duration<10||video.currentTime<5)return;
+        function record(event){
+            const cast=event?.type==='gc:cast-progress'?event.detail:null;
+            if(!cast&&(d.gcCasting==='1'||d.gcRuntimeRejected==='1'))return;
+            const seconds=Number(cast?cast.seconds:video.currentTime),duration=Number(cast?cast.duration:video.duration),ended=cast?cast.ended:video.ended;
+            if(!(engaged||cast)||!Number.isFinite(duration)||duration<10||!Number.isFinite(seconds)||seconds<5)return;
             const entries=read().filter(x=>x.key!==d.key);
-            if(!video.ended&&video.duration-video.currentTime>Math.min(25,video.duration*.04)){
-                entries.unshift({key:d.key,title:d.name,url:d.watch,image:d.image,episode:d.episode,addon:d.addon,genres:d.genres,seconds:Math.floor(video.currentTime),duration:Math.round(video.duration)});
+            if(!ended&&duration-seconds>Math.min(25,duration*.04)){
+                entries.unshift({key:d.key,title:d.name,url:d.watch,image:d.image,episode:d.episode,addon:d.addon,genres:d.genres,seconds:Math.floor(seconds),duration:Math.round(duration)});
             }
             write(entries);stamp=Date.now();
         }
+        frame.addEventListener('gc:cast-progress',event=>{if(event.detail?.ended||Date.now()-stamp>5000)record(event);});
         video.addEventListener('timeupdate',()=>{if(Date.now()-stamp>5000)record()});
         for(const name of ['pause','ended','seeked'])video.addEventListener(name,record);
         document.addEventListener('visibilitychange',()=>{if(document.hidden)record()});
@@ -2997,6 +4088,48 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
 </script>
 <script nonce="<?=gv_e($nonce)?>">
 (()=>{
+    const poster=document.querySelector('.gc-now-poster');
+    if(poster){
+        const hide=()=>poster.remove();
+        poster.addEventListener('error',hide,{once:true});
+        if(poster.complete&&poster.naturalWidth===0)hide();
+    }
+    const panel=document.querySelector('[data-gc-recommendations]');
+    if(!panel)return;
+    async function load(){
+        try{
+            const res=await fetch(panel.dataset.gcRecommendations,{credentials:'same-origin',cache:'no-store'});
+            if(!res.ok)throw new Error('Unable to load recommendations');
+            const data=await res.json();if(!Array.isArray(data.items)||!data.items.length)throw new Error('No recommendations');
+            const node=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text)n.textContent=text;return n;};
+            const list=node('div','recommendations-list');
+            for(const item of data.items){
+                const url=new URL(item.url,location.origin);
+                if(url.origin!==location.origin)continue;
+                const a=node('a','recommendation-card');a.href=url.href;
+                const art=node('div','recommendation-art'+(item.poster?' poster-fallback':''));
+                if(item.image){const img=node('img','');img.src=item.image;img.alt='';img.loading='lazy';img.decoding='async';art.append(img);}
+                else art.append(node('span','recommendation-placeholder','▶'));
+                const info=node('div','recommendation-info');info.append(node('strong','',item.title),node('span','',(item.year?item.year+' · ':'')+(data.type==='tv'?'Series':'Movie')));
+                a.append(art,info,node('span','recommendation-arrow','›'));list.append(a);
+            }
+            if(!list.children.length)throw new Error('No recommendations');
+            panel.querySelector('#recommendations-heading').textContent=data.heading||'Recommended';
+            const previous=panel.querySelector('.recommendations-list,#gc-rec-empty');
+            if(previous)previous.replaceWith(list);else panel.append(list);
+        }catch{const empty=panel.querySelector('#gc-rec-empty');if(empty)empty.textContent='No recommendations available right now.';}
+    }
+    // Start after the playback request has had priority; never block the
+    // initial HTML or the player's source selection.
+    if(document.getElementById('gc-player-frame')?.dataset.sourceUrl){
+        let requested=false;const once=()=>{if(requested)return;requested=true;setTimeout(load,500);};
+        document.getElementById('video')?.addEventListener('playing',once,{once:true});
+        window.addEventListener('gc:sources-ready',once,{once:true});
+    }else setTimeout(load,2500);
+})();
+</script>
+<script nonce="<?=gv_e($nonce)?>">
+(()=>{
     'use strict';
     const video=document.getElementById('video'), status=document.getElementById('player-status');
     if(!video||!status)return;
@@ -3011,6 +4144,19 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
         const episode=document.getElementById('gc-watch-episode')?.textContent?.trim();
         return (heading && page && page.startsWith(heading) ? page : (heading ? [heading,episode].filter(Boolean).join(' - ') : page))?.replace(/[\r\n\x00-\x1f]/g,' ').trim()||'Video';
     }
+    function downloadFilename(title,ext){
+        let name=String(title||'Video').replace(/[\x00-\x1f\x7f<>:\x22/\\|?*]/g,'_').replace(/^[ .]+|[ .]+$/g,'');
+        name=Array.from(name).slice(0,150).join('').replace(/[. ]+$/,'')||'Video';
+        if(/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(name))name='_'+name;
+        return name.toLowerCase().endsWith('.'+ext)?name:name+'.'+ext;
+    }
+    function downloadExtension(url,mime){
+        const type=String(mime||'').toLowerCase().split(';',1)[0].trim();
+        const types={'video/mp4':'mp4','video/webm':'webm','video/ogg':'ogv','video/quicktime':'mov','video/x-matroska':'mkv','video/x-msvideo':'avi','audio/mp4':'m4a','audio/mpeg':'mp3','audio/ogg':'ogg','audio/wav':'wav','audio/flac':'flac','video/mp2t':'ts','video/x-flv':'flv','application/dash+xml':'mpd'};
+        if(types[type])return types[type];
+        const ext=url.pathname.toLowerCase().match(/\.(mp4|m4v|webm|ogv|mov|mkv|avi|m4a|mp3|ogg|wav|flac|ts|m2ts|mts|flv|mpd)(?:\/|$)/)?.[1];
+        return ext==='m4v'?'mp4':ext||'mp4';
+    }
     function externalPlaylistFilename(title){
         return (title.replace(/[<>:\x22/\\|?*]/g,'_').replace(/[. ]+$/,'').slice(0,150)||'Video')+'.m3u';
     }
@@ -3023,6 +4169,219 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
     const pending=new Map();
     let active=null,reported=null,current=null,run=0,engine='native',started=false,resetting=false,failure=false,timer=null,destroy=null,stallTimer=null,nextTimer=null;
     let resumeAt=0,lastPosition=0,attempted=new Set(),opaqueHlsFallback=false,routeTried=new Set(),directRoute=false;
+    // The HTML and controls are already mounted. One discovery request streams
+    // metadata and source batches; no second provider search or page reload.
+    const lookupFrame=document.getElementById('gc-player-frame');
+    const lookupURL=lookupFrame?.dataset.sourceUrl||'';
+    let discoveryPending=!!lookupURL,lookupController=null,lookupRun=0;
+    let lookupFatalError=false,fallbackStarted=false,everPlayed=false,starterTimer=null,discoveryWatchdog=null;
+    let castActive=false,castHandoff=false,holdPlayback=false;
+    function providerMemoryKey(){
+        if(!lookupFrame||lookupFrame.dataset.addon!=='0')return '';
+        try{
+            const path=new URL(lookupFrame.dataset.base,location.href).pathname;
+            const type=String(lookupFrame.dataset.key||'').startsWith('tv:')?'tv':'movie';
+            return 'gc-last-matched-provider-v2:'+path+':'+type;
+        }catch{return '';}
+    }
+    function readPreferredProvider(){
+        const key=providerMemoryKey();if(!key)return '';
+        try{const id=localStorage.getItem(key)||'';return /^[1-9][0-9]{0,9}$/.test(id)?id:'';}catch{return '';}
+    }
+    function sourceMemoryKey(){
+        const key=lookupFrame?.dataset.key||'';
+        return key ? 'gc-working-source-v1:'+location.pathname+':'+key : '';
+    }
+    function rememberedSource(){
+        try{const key=sourceMemoryKey(),v=key&&JSON.parse(sessionStorage.getItem(key)||'null');return v&&Date.now()-v.at<1800000?v:null;}catch{return null;}
+    }
+    function rememberWorkingProvider(){
+        try{const key=sourceMemoryKey(),fingerprint=current?.dataset.sourceFingerprint;
+            if(key&&fingerprint)sessionStorage.setItem(key,JSON.stringify({fingerprint,at:Date.now()}));}catch{}
+
+        const key=providerMemoryKey(),id=current?.dataset.providerId||'';
+        if(!key||current?.dataset.matchStatus!=='matched'||!/^[1-9][0-9]{0,9}$/.test(id))return;
+        try{localStorage.setItem(key,id);}catch{}
+    }
+    function clearDiscoveryTimers(){clearTimeout(starterTimer);clearTimeout(discoveryWatchdog);starterTimer=discoveryWatchdog=null;}
+    function recoverStable(){
+        if(fallbackStarted||everPlayed||lookupFatalError||castActive||castHandoff||!lookupFrame?.dataset.stableUrl)return false;
+        const destination=new URL(lookupFrame.dataset.stableUrl,location.href);
+        if(destination.origin!==location.origin||destination.searchParams.get('gc_async')!=='0')return false;
+        fallbackStarted=true;clearDiscoveryTimers();++lookupRun;lookupController?.abort();
+        report('Reconnecting using the standard playback search…');
+        window.location.replace(destination.href);return true;
+    }
+    const sourceKeys=new Map(buttons.map(b=>[b.dataset.url,b]));
+    function addSources(list){
+        const added=[];
+        for(const s of Array.isArray(list)?list:[]){
+            if(!s||typeof s.url!=='string'||!s.url)continue;
+            if(String(lookupFrame?.dataset.key||'').startsWith('movie:')&&s.matchStatus!=='matched')continue;
+            if(sourceKeys.has(s.url)){
+                const old=sourceKeys.get(s.url);
+                if(s.matchStatus==='matched'){old.dataset.matchStatus='matched';if(s.early)old.dataset.early='1';}
+                added.push(old);continue;
+            }
+            try{const u=new URL(s.url);if(u.protocol!=='https:'||u.username||u.password)continue;}catch{continue;}
+            if(buttons.length>=80){
+                if(s.matchStatus!=='matched')continue;
+                const discard=buttons.find(b=>b.dataset.matchStatus==='unverified'&&b!==current&&!attempted.has(b));
+                if(!discard)continue;
+                sourceKeys.delete(discard.dataset.url);buttons.splice(buttons.indexOf(discard),1);discard.remove();
+            }
+            const b=document.createElement('button');b.type='button';b.className='btn secondary play-source';b.textContent='Play';b.setAttribute('aria-pressed','false');
+            Object.assign(b.dataset,{url:s.url,playbackUrl:s.playbackUrl||s.url,externalUrl:s.externalUrl||'',downloadUrl:s.downloadUrl||'',externalError:s.externalError||'',directAllowed:s.directAllowed?'1':'0',mime:s.mime||'',language:s.language||'Unknown',hdr:s.hdr?'1':'0',early:s.early?'1':'0',providerId:String(s.providerId||0),matchStatus:['matched','unverified','native'].includes(s.matchStatus)?s.matchStatus:'unverified',providerName:String(s.providerName||'').slice(0,80),sourceFingerprint:String(s.sourceFingerprint||'').slice(0,12)});
+            b.addEventListener('click',()=>void open(b,rememberPosition(),true));
+            document.querySelector('.standalone-source-data')?.append(b);
+            buttons.push(b);sourceKeys.set(s.url,b);added.push(b);
+        }
+        embedUI?.setSource();
+        return added;
+    }
+    function applyMetadata(data){
+        if(!lookupFrame||!data)return;
+        if(Number.isFinite(data.runtimeSeconds)&&data.runtimeSeconds>0)lookupFrame.dataset.expectedRuntime=String(data.runtimeSeconds);
+        if(Number.isFinite(data.releaseYear)&&data.releaseYear>0)lookupFrame.dataset.releaseYear=String(data.releaseYear);
+        for(const [field,value] of Object.entries({key:data.key,watch:data.watch,name:data.title,episode:data.episode,genres:data.genres,image:data.image})){
+            if(typeof value==='string')lookupFrame.dataset[field]=value;
+        }
+        const heading=document.getElementById('gc-watch-title'),mediaTitle=document.getElementById('gc-page-media-title'),episodeLine=document.getElementById('gc-watch-episode');
+        if(heading&&data.title)heading.textContent=data.title;
+        if(mediaTitle&&data.mediaTitle)mediaTitle.textContent=data.mediaTitle;
+        if(episodeLine&&typeof data.episodeLine==='string')episodeLine.textContent=data.episodeLine;
+        const title=document.querySelector('.gc-now .gc-title');if(title&&data.mediaTitle)title.textContent=data.mediaTitle;
+        if(typeof data.title==='string'&&document.title.includes('Loading title'))document.title=document.title.replace('Loading title…',data.title);
+        const now=document.querySelector('.gc-now');
+        if(now){
+            let poster=now.querySelector('.gc-now-poster');
+            if(data.poster){
+                if(!poster){poster=document.createElement('img');poster.className='gc-now-poster';poster.width=64;poster.height=96;poster.alt='';poster.decoding='async';poster.referrerPolicy='no-referrer';now.prepend(poster);}
+                poster.addEventListener('error',()=>poster.remove(),{once:true});
+                if(poster.getAttribute('src')!==data.poster)poster.src=data.poster;
+            }else if(poster)poster.remove();
+            const facts=now.querySelector('.gc-facts'),runtime=document.getElementById('gc-embed-runtime');
+            if(facts&&runtime&&Array.isArray(data.facts)){
+                facts.querySelectorAll('[data-gc-fact]').forEach(n=>n.remove());
+                for(const fact of data.facts){const n=document.createElement('span');n.dataset.gcFact='';n.textContent=String(fact);facts.insertBefore(n,runtime);}
+            }
+        }
+        if(typeof data.back==='string'&&data.back.startsWith('/')){
+            const backLink=lookupFrame.querySelector('.gc-return'),pageBack=document.getElementById('gc-watch-back');
+            if(backLink)backLink.href=data.back;
+            if(pageBack){pageBack.href=data.back;if(data.backLabel)pageBack.textContent=data.backLabel;}
+        }
+        if(data.backdrop&&!current)video.poster=data.backdrop;
+    }
+    function startDiscovered(button){
+        if(!button)return false;
+        clearTimeout(starterTimer);starterTimer=null;
+        lookupFrame?.classList.remove('gc-source-searching');
+        if(current){
+            if(!failure||!autoSwitch.checked)return false;
+            engineSelect.value='auto';void open(button,rememberPosition(),false);return true;
+        }
+        void open(button,Number(lookupFrame?.dataset.start)||0,true);return true;
+    }
+    function preferredSource(list){
+        const memory=rememberedSource();
+        const cached=memory&&list.find(b=>b.dataset.sourceFingerprint===memory.fingerprint);
+        if(cached)return cached;
+        const rank=b=>[(b.dataset.matchStatus==='unverified'?1:0),String(b.dataset.language).includes('English')?0:(b.dataset.language==='Unknown'?1:2)];
+        return [...list].sort((a,b)=>{const x=rank(a),y=rank(b);return x[0]-y[0]||x[1]-y[1];})[0]||null;
+    }
+    let starterWait=0;
+    function scheduleStart(){
+        if(current)return;
+        const best=preferredSource(buttons);if(!best)return;
+        if(rememberedSource()?.fingerprint===best.dataset.sourceFingerprint){startDiscovered(best);return;}
+        const unverified=best.dataset.matchStatus==='unverified';
+        if(!unverified&&best.dataset.early==='1'){startDiscovered(best);return;}
+        const english=String(best.dataset.language).includes('English'),unknown=best.dataset.language==='Unknown';
+        const native=best.dataset.matchStatus==='native';
+        if((unverified||native)&&!english&&!unknown)return; // retain foreign-only fallbacks until completion
+        const delay=unverified?4000:(english?900:(unknown?(native?3000:1600):2500));
+        if(starterTimer!==null){if(delay>=starterWait)return;clearTimeout(starterTimer);}
+        starterWait=delay;
+        starterTimer=setTimeout(()=>{
+            starterTimer=null;if(current)return;
+            startDiscovered(preferredSource(buttons));
+        },delay);
+    }
+    function handleLookupEvent(event,token){
+        if(token!==lookupRun||!event||typeof event!=='object')return;
+        if(event.event==='meta'){applyMetadata(event);return;}
+        if(event.event==='sources'){
+            addSources(event.sources);
+            if(!current){scheduleStart();}
+            else if(failure&&autoSwitch.checked){startDiscovered(nextSource());}
+            return;
+        }
+        if(event.event==='complete'){
+            const ranked=addSources(event.sources);
+            lookupFatalError=!!event.error;
+            discoveryPending=false;clearDiscoveryTimers();lookupFrame?.classList.remove('gc-source-searching');
+            if(!current){
+                if(!startDiscovered(preferredSource([...ranked,...buttons]))){
+                    retry.disabled=false;
+                    if(!recoverStable())report(event.error||'No supported direct media sources were returned. Retry to search again.',true);
+                }
+            }else if(failure&&autoSwitch.checked){
+                if(!startDiscovered(nextSource())&&!recoverStable())report('All available sources have been tried. Retry to search again.',true);
+            }
+            window.dispatchEvent(new Event('gc:sources-ready'));
+        }
+    }
+    async function discover(){
+        if(!lookupURL)return;
+        const token=++lookupRun;if(lookupController)lookupController.abort();
+        const controller=new AbortController();lookupController=controller;
+        clearDiscoveryTimers();lookupFatalError=false;discoveryPending=true;retry.disabled=true;
+        let expired=false;
+        const armWatchdog=(delay=65000)=>{
+            clearTimeout(discoveryWatchdog);
+            discoveryWatchdog=setTimeout(()=>{expired=true;controller.abort();},delay);
+        };
+        armWatchdog(30000);
+        if(!current){lookupFrame?.classList.add('gc-source-searching');report('Selecting compatible playback sources…');}
+        let complete=false;
+        const consume=line=>{
+            if(!line.trim()||token!==lookupRun)return;
+            const event=JSON.parse(line);
+            if(event.event==='complete')complete=true;
+            else armWatchdog();
+            handleLookupEvent(event,token);
+        };
+        try{
+            const url=new URL(lookupURL,location.href),preferred=readPreferredProvider();
+            if(preferred)url.searchParams.set('gc_provider',preferred);
+            const res=await fetch(url.href,{headers:{Accept:'application/x-ndjson'},credentials:'same-origin',cache:'no-store',signal:controller.signal});
+            if(!res.ok)throw new Error('Source lookup failed.');
+            if(res.body&&typeof res.body.getReader==='function'){
+                const reader=res.body.getReader(),decoder=new TextDecoder();let buffer='';
+                while(true){
+                    const {value,done}=await reader.read();
+                    if(done){buffer+=decoder.decode();break;}
+                    buffer+=decoder.decode(value,{stream:true});
+                    let at;while((at=buffer.indexOf('\n'))>=0){consume(buffer.slice(0,at));buffer=buffer.slice(at+1);}
+                }
+                if(buffer.trim())consume(buffer);
+            }else{for(const line of (await res.text()).split('\n'))consume(line);}
+            if(!complete&&token===lookupRun)throw new Error('The source lookup ended before completion.');
+        }catch(e){
+            if(token!==lookupRun||(controller.signal.aborted&&!expired))return;
+            discoveryPending=false;clearDiscoveryTimers();lookupFrame?.classList.remove('gc-source-searching');retry.disabled=false;
+            if(!current&&!startDiscovered(preferredSource(buttons))){
+                if(!recoverStable())report('Source lookup interrupted. Retry to search again.',true);
+            }else if(failure&&autoSwitch.checked&&!startDiscovered(nextSource())){
+                if(!recoverStable())report('Source lookup interrupted. Retry to search again.',true);
+            }
+            window.dispatchEvent(new Event('gc:sources-ready'));
+        }finally{
+            if(token===lookupRun){clearTimeout(discoveryWatchdog);discoveryWatchdog=null;lookupController=null;}
+        }
+    }
+
     // Both playback routes use this single custom player UI. The ordinary watch
     // page also retains its source list, engine settings, and diagnostics.
     function setupEmbedControls(){
@@ -3030,12 +4389,23 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
         if(!ui)return null;
         const frame=document.getElementById('gc-player-frame');
         const el=name=>document.getElementById('gc-embed-'+name);
-        const center=el('center'), spinner=el('spinner'), message=el('message'), action=el('action'),wheelCount=el('wheel-count');
+        const center=el('center'), spinner=el('spinner'), message=el('message'), action=el('action'),wheelCount=el('wheel-count'),wheelLabel=el('wheel-label');
         const progress=el('progress'), time=el('time'), play=el('play'), mute=el('mute'), volume=el('volume');
         const pane=el('settings'), settingsButton=el('settings-button'), full=el('fullscreen'), chrome=el('chrome');
         const uiSpeed=el('speed'),sourceButton=el('source-button'),audioButton=el('audio-button'),captionsButton=el('captions-button'),paneTitle=el('settings-title'),speedRow=el('speed-row');
         let hideTimer=null,mode='loading',backend=null,backendType='native',scrubbing=false,lastPointer='mouse';
-        let selectedQuality='auto',captionDisabled=true,paneMode='all',audioChosen=false;
+        let selectedQuality='auto',captionDisabled=true,captionWanted=null,paneMode='all',audioChosen=false;
+        let localSubtitle=null,localSubtitleURL=null,subtitleGeneration=0;
+        let castReady=false,castPending=false,castContext=null,remotePlayer=null,remoteController=null,castSource=null,castSession=null,castContentId='',castPosition=0,castDuration=0,castPaused=false,castDevice='TV',castLoaded=false,castFinished=false,castPoll=null,castAcceptedAt=0;
+        const castButton=el('cast'),castState=el('cast-state');
+        function remoteMode(){return castActive&&remotePlayer!==null;}
+        function mediaPosition(){return remoteMode()?castPosition:(Number(video.currentTime)||0);}
+        function mediaDuration(){return remoteMode()?castDuration:video.duration;}
+        function castSeek(position){
+            if(!remoteMode()||!remotePlayer.canSeek||!Number.isFinite(castDuration)||castDuration<=0)return;
+            castPosition=Math.max(0,Math.min(castDuration,position));remotePlayer.currentTime=castPosition;
+            remoteController.seek();updateProgress();
+        }
         const englishTrack=t=>/^(en(?:[-_][a-z0-9]+)*|eng|english)$/i.test(String(t?.lang||t?.language||''))||/\benglish\b/i.test(String(t?.name||t?.label||''));
         function clock(seconds){
             const n=Math.max(0,Math.floor(Number.isFinite(seconds)?seconds:0));
@@ -3057,7 +4427,7 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
         function paintRange(){
             const pct=Number(progress.value)/10;
             let buffered=pct;
-            for(let i=0;i<video.buffered.length;i++){
+            for(let i=0;!remoteMode()&&i<video.buffered.length;i++){
                 if(video.buffered.start(i)<=video.currentTime&&video.buffered.end(i)>=video.currentTime&&Number.isFinite(video.duration)&&video.duration>0){
                     buffered=Math.max(pct,Math.min(100,100*video.buffered.end(i)/video.duration));break;
                 }
@@ -3071,21 +4441,26 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
             if(document.fullscreenElement||document.webkitFullscreenElement){event.preventDefault();void toggleFullscreen();}
         });
         function updateProgress(){
-            const valid=Number.isFinite(video.duration)&&video.duration>0;
-            progress.disabled=!valid;
-            if(!scrubbing)progress.value=valid?Math.round((video.currentTime||0)/video.duration*1000):0;
+            const duration=mediaDuration(),position=mediaPosition(),valid=Number.isFinite(duration)&&duration>0;
+            progress.disabled=!valid||(remoteMode()&&!remotePlayer.canSeek);
+            if(!scrubbing)progress.value=valid?Math.round(position/duration*1000):0;
             paintRange();
             if(scrubbing)return;
-            time.textContent=clock(video.currentTime)+' / '+(valid?clock(video.duration):'--:--');
+            time.textContent=clock(position)+' / '+(valid?clock(duration):'--:--');
         }
         function updateButtons(){
-            const paused=video.paused||video.ended;
+            const remote=remoteMode(),paused=remote?castPaused:video.paused||video.ended;
             // SVG icons follow the accessible play/pause state below.
             play.setAttribute('aria-label',paused?'Play':'Pause');play.title=paused?'Play':'Pause';
-            const muted=video.muted||video.volume===0;
+            const level=remote?Math.max(0,Math.min(1,Number(remotePlayer.volumeLevel)||0)):video.volume;
+            const muted=remote?remotePlayer.isMuted||level===0:video.muted||video.volume===0;
             mute.title=muted?'Unmute':'Mute';mute.setAttribute('aria-label',mute.title);
-            volume.style.setProperty('--fill',(muted?0:video.volume*100)+'%');
-            volume.value=muted?0:video.volume;
+            volume.style.setProperty('--fill',(muted?0:level*100)+'%');
+            volume.value=muted?0:level;
+            play.disabled=remote&&!remotePlayer.canPause;
+            mute.disabled=volume.disabled=remote&&!remotePlayer.canControlVolume;
+            el('back').disabled=el('forward').disabled=remote&&!remotePlayer.canSeek;
+            back.disabled=forward.disabled=remote?!remotePlayer.canSeek:!current;
         }
         function chromeVisible(){return !frame.classList.contains('gc-controls-hidden');}
         function showChrome(){
@@ -3113,8 +4488,9 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
             paneMode=kind;pane.hidden=false;refreshTracks();syncPane();showChrome();
         }
         function setStatus(text,terminal){
+            if(castActive)return;
             if(terminal){
-                mode='failed';frame.classList.remove('gc-loading');center.hidden=false;spinner.hidden=true;message.textContent='No available source could be played.';message.hidden=false;action.textContent='Retry';action.hidden=false;
+                mode='failed';frame.classList.remove('gc-loading');center.hidden=false;spinner.hidden=true;message.textContent=/^Runtime mismatch/.test(text)?text.split(' All available sources')[0]:'No available source could be played.';message.hidden=false;action.textContent='Retry';action.hidden=false;
                 closePane();return;
             }
             if(/^Loading selected language: /.test(text)){
@@ -3125,14 +4501,14 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
                 mode='loading';frame.classList.add('gc-loading');center.hidden=false;spinner.hidden=false;message.hidden=false;action.hidden=true;
                 const switching=text.includes('Switching to the next source');
                 const total=buttons.length;
+                if(!total||text.startsWith('Selecting additional')||(!current&&discoveryPending)){
+                    if(wheelCount)wheelCount.textContent='…';
+                    if(wheelLabel)wheelLabel.textContent='Finding sources';
+                    message.textContent='Finding playback sources…';transport.hidden=true;ui.classList.add('gc-busy');showChrome();return;
+                }
                 const position=Math.min(total,Math.max(1,attempted.size+(switching?1:0)));
-                if(wheelCount)wheelCount.textContent=position+' / '+total;
-                spinner.style?.setProperty('--wheel-progress',total?(position/total*100)+'%':'0%');
-                const step=360/Math.max(total,1),gap=Math.min(3,step*.16);
-                spinner.style?.setProperty('--wheel-step',step+'deg');
-                spinner.style?.setProperty('--wheel-gap',gap+'deg');
-                spinner.style?.setProperty('--wheel-active-start',((position-1)*step)+'deg');
-                spinner.style?.setProperty('--wheel-active-end',(position*step)+'deg');
+                if(wheelCount)wheelCount.textContent=String(position).padStart(2,'0')+' / '+String(total).padStart(2,'0');
+                if(wheelLabel)wheelLabel.textContent=text.startsWith('Buffering')?'Buffering video':'Connecting to source';
                 message.textContent=switching?'Switching to source '+position+' of '+total+'…'
                     :text.startsWith('Buffering')?'Buffering video…'
                     :'Trying source '+position+' of '+total+'…';
@@ -3149,12 +4525,14 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
             updateButtons();updateProgress();
         }
         function togglePlayback(){
+            if(remoteMode()){if(remotePlayer.canPause)remoteController.playOrPause();showChrome();return;}
+            if(castHandoff)return;
             if(mode==='failed'){retry.click();return;}
-            if(video.paused||video.ended){if(video.ended)try{video.currentTime=0;}catch{} void tryPlay(run);}
+            if(video.paused||video.ended){if(video.ended)try{video.currentTime=0;}catch{} void tryPlay(run,true);}
             else video.pause();
             showChrome();
         }
-        function toggleMute(){video.muted=!video.muted;if(!video.muted&&video.volume===0)video.volume=1;updateButtons();showChrome();}
+        function toggleMute(){if(remoteMode()){if(remotePlayer.canControlVolume)remoteController.muteOrUnmute();showChrome();return;}video.muted=!video.muted;if(!video.muted&&video.volume===0)video.volume=1;updateButtons();showChrome();}
         async function toggleFullscreen(){
             try{
                 if(document.fullscreenElement||document.webkitFullscreenElement){
@@ -3171,11 +4549,16 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
             full.title=isFull?'Exit fullscreen':'Fullscreen';
             full.setAttribute('aria-label',full.title);
         }
+        const trackRowOptions=new Map();
         function rows(name,items,choice,onChange){
             const row=el(name+'-row'),select=el(name);
             row.hidden=paneMode==='all'?items.length<2:(name!==paneMode||items.length===0);
-            select.replaceChildren();
-            for(const item of items){const option=document.createElement('option');option.value=String(item[0]);option.textContent=item[1];select.append(option);}
+            const signature=JSON.stringify(items);
+            if(trackRowOptions.get(name)!==signature){
+                select.replaceChildren();
+                for(const item of items){const option=document.createElement('option');option.value=String(item[0]);option.textContent=item[1];select.append(option);}
+                trackRowOptions.set(name,signature);
+            }
             if(items.some(item=>String(item[0])===String(choice)))select.value=String(choice);
             select.onchange=()=>{try{onChange(select.value);}catch{}showChrome();};
         }
@@ -3183,56 +4566,125 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
             const h=Number(l?.height||0);const rate=Number(l?.bitrate||l?.bandwidth||0);
             return (h?h+'p':(l?.name||'Level '+(i+1)))+(rate>0?' · '+(rate/1000000).toFixed(1)+' Mbps':'');
         }
-        function trackLabel(t,i){return String(t?.name||t?.label||t?.lang||t?.language||'Track '+(i+1)).slice(0,80);}
+        function trackLabel(t,i){
+            const name=String(t?.name||t?.label||'').trim(),lang=String(t?.lang||t?.language||'').trim();let pretty=lang;
+            try{if(lang&&/^[a-z]{2,3}(?:[-_][a-z0-9]+)*$/i.test(lang))pretty=new Intl.DisplayNames(['en'],{type:'language'}).of(lang.replaceAll('_','-'))||lang;}catch{}
+            return (name?(pretty&&name.toLowerCase()!==pretty.toLowerCase()&&name.toLowerCase()!==lang.toLowerCase()?name+' · '+pretty:name):(pretty||('Track '+(i+1)))).slice(0,100);
+        }
+        function readTracks(get){try{return Array.from(get()||[]).filter(Boolean);}catch{return [];}}
+        function sameHlsTrack(a,b){
+            if(!a||!b)return false;if(a===b)return true;
+            if(a.groupId!=null&&b.groupId!=null&&a.id!=null&&b.id!=null)return String(a.groupId)===String(b.groupId)&&String(a.id)===String(b.id);
+            return String(a.name||'')===String(b.name||'')&&String(a.lang||'')===String(b.lang||'')&&String(a.url||'')===String(b.url||'')&&String(a.groupId||'')===String(b.groupId||'');
+        }
+        function sameTextTrack(a,b){
+            const left=String(a?.name||a?.label||'').trim().toLowerCase(),right=String(b?.name||b?.label||'').trim().toLowerCase();
+            return !!left&&left===right&&String(a?.lang||a?.language||'').toLowerCase()===String(b?.lang||b?.language||'').toLowerCase();
+        }
+        function trackItems(list,prefix=''){
+            const labels=list.map(trackLabel),totals=new Map(),seen=new Map();
+            for(const label of labels)totals.set(label,(totals.get(label)||0)+1);
+            return labels.map((label,i)=>{const n=(seen.get(label)||0)+1;seen.set(label,n);return [prefix+i,totals.get(label)>1?label+' · '+n:label];});
+        }
         function refreshSources(){
             const counts=new Map(),seen=new Map();
             const languages=buttons.map(button=>String(button.dataset.language||'Unknown').slice(0,80));
             for(const language of languages)counts.set(language,(counts.get(language)||0)+1);
             const items=languages.map((language,index)=>{
                 const number=(seen.get(language)||0)+1;seen.set(language,number);
-                return [index,counts.get(language)>1?language+' '+number:language];
-            });
+                const label=counts.get(language)>1?language+' '+number:language;
+                return [index,label+(buttons[index].dataset.matchStatus==='unverified'?' · Unverified':'')];
+            }).filter(([index])=>buttons[index].dataset.runtimeRejected!=='1');
             const selected=Math.max(0,buttons.indexOf(current));
             rows('source',items,String(selected),value=>{
                 const button=buttons[Number(value)];
                 if(!button||button===current)return;
                 closePane();void open(button,rememberPosition(),false,null,true);
             });
-            sourceButton.disabled=buttons.length<2;
+            sourceButton.disabled=castActive||!items.length||(items.length<2&&current?.dataset.runtimeRejected!=='1');
             sourceButton.title=sourceButton.disabled?'Only one source language available':'Change source language';
         }
         function refreshTracks(){
+            if(castActive){sourceButton.disabled=audioButton.disabled=captionsButton.disabled=settingsButton.disabled=uiSpeed.disabled=speed.disabled=true;return;}
+            settingsButton.disabled=uiSpeed.disabled=speed.disabled=false;
             const none=[];let qualities=none,audios=none,captions=none,q='auto',a='0',c='off',chooseQ=()=>{},chooseA=()=>{},chooseC=()=>{};
             try{
                 if(backendType==='hls'&&backend){
-                    const h=backend,levels=Array.isArray(h.levels)?h.levels:[],audio=Array.isArray(h.audioTracks)?h.audioTracks:[],sub=Array.isArray(h.subtitleTracks)?h.subtitleTracks:[];
+                    const h=backend,levels=readTracks(()=>h.levels),groupAudio=readTracks(()=>h.audioTracks),groupSub=readTracks(()=>h.subtitleTracks);
+                    const allAudio=typeof h.setAudioOption==='function'?readTracks(()=>h.allAudioTracks):[];
+                    const allSub=typeof h.setSubtitleOption==='function'?readTracks(()=>h.allSubtitleTracks):[];
+                    const audio=allAudio.length?allAudio:groupAudio,sub=allSub.length?allSub:groupSub;
                     if(levels.length>1){qualities=[['auto','Auto'],...levels.map((l,i)=>[i,levelsLabel(l,i)])];q=h.autoLevelEnabled?'auto':String(h.currentLevel);chooseQ=v=>{h.currentLevel=v==='auto'?-1:Number(v);};}
-                    audios=audio.map((t,i)=>[i,trackLabel(t,i)]);a=String(h.audioTrack);chooseA=v=>{audioChosen=true;h.audioTrack=Number(v);};
-                    const en=audio.findIndex(englishTrack);if(!audioChosen&&en>=0&&h.audioTrack!==en){audioChosen=true;h.audioTrack=en;a=String(en);}
-                    if(captionDisabled){h.subtitleDisplay=false;if(h.subtitleTrack>=0)h.subtitleTrack=-1;}
-                    const embedded=Array.from(video.textTracks||[]).filter(t=>t.kind==='captions'||(t.kind==='subtitles'&&!sub.some(x=>String(x.name||'')===String(t.label||'')&&String(x.lang||'')===String(t.language||''))));
+                    const actual=groupAudio[h.audioTrack];
+                    const ai=audio.findIndex(t=>sameHlsTrack(t,actual));
+                    const selectAudio=i=>{
+                        const wanted=audio[i];if(!wanted)return false;
+                        const index=groupAudio.findIndex(t=>sameHlsTrack(t,wanted));
+                        audioChosen=true;
+                        if(index>=0){if(h.audioTrack!==index)h.audioTrack=index;return true;}
+                        if(typeof h.setAudioOption==='function'&&h.setAudioOption(wanted))return true;
+                        audioChosen=false;return false;
+                    };
+                    audios=trackItems(audio);a=String(Math.max(0,ai));chooseA=v=>selectAudio(Number(v));
+                    const en=audio.findIndex(englishTrack);
+                    if(!audioChosen&&en>=0){if(ai===en)audioChosen=true;else try{if(selectAudio(en))a=String(en);}catch{audioChosen=false;}}
+                    if(captionDisabled){if(h.subtitleDisplay)h.subtitleDisplay=false;if(h.subtitleTrack>=0)h.subtitleTrack=-1;}
+                    const embedded=readTracks(()=>video.textTracks).filter(t=>t.kind==='captions'||(t.kind==='subtitles'&&!sub.some(x=>sameTextTrack(x,t))));
                     if(captionDisabled)embedded.forEach(t=>{if(t.mode==='showing')t.mode='hidden';});
                     if(sub.length||embedded.length){
-                        captions=[['off','Off'],...sub.map((t,i)=>['h:'+i,trackLabel(t,i)]),...embedded.map((t,i)=>['e:'+i,trackLabel(t,i)])];
-                        const shown=embedded.findIndex(t=>t.mode==='showing');c=captionDisabled?'off':shown>=0?'e:'+shown:h.subtitleTrack>=0?'h:'+h.subtitleTrack:'off';
-                        chooseC=v=>{captionDisabled=v==='off';const rendition=v.startsWith('h:');h.subtitleTrack=rendition?Number(v.slice(2)):-1;h.subtitleDisplay=rendition;embedded.forEach((t,i)=>{t.mode=v==='e:'+i?'showing':'hidden';});};
+                        captions=[['off','Off'],...trackItems(sub,'h:'),...trackItems(embedded,'e:')];
+                        const shown=embedded.findIndex(t=>t.mode==='showing'),si=sub.findIndex(t=>sameHlsTrack(t,groupSub[h.subtitleTrack]));
+                        c=captionDisabled?'off':shown>=0?'e:'+shown:si>=0?'h:'+si:'off';
+                        if(!captionDisabled&&c==='off'&&captionWanted){const i=sub.findIndex(t=>sameHlsTrack(t,captionWanted));if(i>=0)c='h:'+i;}
+                        chooseC=v=>{
+                            if(v==='off'){captionDisabled=true;captionWanted=null;h.subtitleDisplay=false;h.subtitleTrack=-1;embedded.forEach(t=>{if(t.mode==='showing')t.mode='hidden';});return;}
+                            if(v.startsWith('h:')){
+                                const wanted=sub[Number(v.slice(2))];if(!wanted)return;
+                                captionDisabled=false;captionWanted=wanted;embedded.forEach(t=>{if(t.mode==='showing')t.mode='hidden';});
+                                const index=groupSub.findIndex(t=>sameHlsTrack(t,wanted));
+                                if(index>=0)h.subtitleTrack=index;
+                                else if(typeof h.setSubtitleOption!=='function'||!h.setSubtitleOption(wanted)){captionDisabled=true;captionWanted=null;return;}
+                                h.subtitleDisplay=true;
+                            }else if(v.startsWith('e:')){
+                                const index=Number(v.slice(2));if(!embedded[index])return;
+                                captionDisabled=false;captionWanted=null;h.subtitleDisplay=false;h.subtitleTrack=-1;
+                                embedded.forEach((t,i)=>{const mode=i===index?'showing':'hidden';if(t.mode!==mode)t.mode=mode;});
+                            }
+                        };
                     }
                 }else if(backendType==='dash'&&backend){
-                    const d=backend,levels=d.getRepresentationsByType?.('video')||[],audio=d.getTracksFor?.('audio')||[],sub=d.getTracksFor?.('text')||[];
+                    const d=backend,levels=readTracks(()=>d.getRepresentationsByType?.('video')),audio=readTracks(()=>d.getTracksFor?.('audio')),sub=readTracks(()=>d.getTracksFor?.('text'));
                     if(levels.length>1){qualities=[['auto','Auto'],...levels.map((l,i)=>[String(l.id),levelsLabel(l,i)])];q=selectedQuality;chooseQ=v=>{selectedQuality=v;d.updateSettings({streaming:{abr:{autoSwitchBitrate:{video:v==='auto'}}}});if(v!=='auto'){const l=levels.find(x=>String(x.id)===v);if(l)d.setRepresentationForTypeById('video',l.id);}};}
                     const currentAudio=d.getCurrentTrackFor?.('audio');
-                    audios=audio.map((t,i)=>[i,trackLabel(t,i)]);a=String(Math.max(0,audio.findIndex(t=>t===currentAudio||(t.id!=null&&t.id===currentAudio?.id))));chooseA=v=>{audioChosen=true;if(audio[Number(v)])d.setCurrentTrack(audio[Number(v)]);};
-                    const en=audio.findIndex(englishTrack);if(!audioChosen&&en>=0){audioChosen=true;if(a!==String(en))d.setCurrentTrack(audio[en]);a=String(en);}
+                    audios=trackItems(audio);a=String(Math.max(0,audio.findIndex(t=>t===currentAudio||(t.id!=null&&t.id===currentAudio?.id))));chooseA=v=>{audioChosen=true;if(audio[Number(v)])d.setCurrentTrack(audio[Number(v)]);};
+                    const en=audio.findIndex(englishTrack);if(!audioChosen&&en>=0){if(a!==String(en))d.setCurrentTrack(audio[en]);audioChosen=true;a=String(en);}
                     if(captionDisabled&&sub.length&&d.isTextEnabled?.())d.enableText?.(false);
-                    if(sub.length){captions=[['off','Off'],...sub.map((t,i)=>[i,trackLabel(t,i)])];const track=d.getCurrentTrackFor?.('text');c=captionDisabled?'off':String(Math.max(0,sub.findIndex(t=>t===track||(t.id!=null&&t.id===track?.id))));chooseC=v=>{captionDisabled=v==='off';d.enableText?.(!captionDisabled);d.setTextTrack(captionDisabled?-1:(sub[Number(v)]?.index??Number(v)));};}
-                }else{
-                    const audio=Array.from(video.audioTracks||[]),sub=Array.from(video.textTracks||[]).filter(t=>t.kind==='subtitles'||t.kind==='captions');
-                    audios=audio.map((t,i)=>[i,trackLabel(t,i)]);a=String(Math.max(0,audio.findIndex(t=>t.enabled)));chooseA=v=>{audioChosen=true;audio.forEach((t,i)=>{t.enabled=i===Number(v);});};
-                    const en=audio.findIndex(englishTrack);if(!audioChosen&&en>=0){audioChosen=true;audio.forEach((t,i)=>{t.enabled=i===en;});a=String(en);}
-                    if(captionDisabled)sub.forEach(t=>{if(t.mode==='showing')t.mode='disabled';});
-                    if(sub.length){captions=[['off','Off'],...sub.map((t,i)=>[i,trackLabel(t,i)])];const i=sub.findIndex(t=>t.mode==='showing');c=i<0?'off':String(i);chooseC=v=>{captionDisabled=v==='off';sub.forEach((t,i)=>{t.mode=!captionDisabled&&i===Number(v)?'showing':'disabled';});};}
+                    if(sub.length){captions=[['off','Off'],...trackItems(sub)];const track=d.getCurrentTrackFor?.('text');c=captionDisabled?'off':String(Math.max(0,sub.findIndex(t=>t===track||(t.id!=null&&t.id===track?.id))));chooseC=v=>{captionDisabled=v==='off';d.enableText?.(!captionDisabled);d.setTextTrack(captionDisabled?-1:(sub[Number(v)]?.index??Number(v)));};}
                 }
             }catch{}
+            // HTML media tracks may arrive later or not be exposed by the streaming library.
+            if(!audios.length){
+                const audio=readTracks(()=>video.audioTracks);
+                if(audio.length){
+                    audios=trackItems(audio);a=String(Math.max(0,audio.findIndex(t=>t.enabled)));
+                    chooseA=v=>{const index=Number(v);if(!audio[index])return;audioChosen=true;audio.forEach((t,i)=>{const enabled=i===index;if(t.enabled!==enabled)t.enabled=enabled;});};
+                    const en=audio.findIndex(englishTrack);if(!audioChosen&&en>=0){try{chooseA(String(en));a=String(en);}catch{audioChosen=false;}}
+                }
+            }
+            if(backendType==='dash'&&captions.length&&localSubtitle){
+                const priorChoose=chooseC;const track=localSubtitle.track;
+                captions=[...captions,['local',localSubtitle.label]];
+                if(track.mode==='showing')c='local';
+                chooseC=v=>{if(v==='local'){priorChoose('off');captionDisabled=false;track.mode='showing';}else{track.mode='hidden';priorChoose(v);}};
+            }
+            if(!captions.length){
+                const sub=readTracks(()=>video.textTracks).filter(t=>t.kind==='subtitles'||t.kind==='captions');
+                if(captionDisabled)sub.forEach(t=>{if(t.mode==='showing')t.mode='hidden';});
+                if(sub.length){
+                    captions=[['off','Off'],...trackItems(sub)];const i=sub.findIndex(t=>t.mode==='showing');c=i<0?'off':String(i);
+                    chooseC=v=>{captionDisabled=v==='off';sub.forEach((t,i)=>{const mode=!captionDisabled&&i===Number(v)?'showing':'hidden';if(t.mode!==mode)t.mode=mode;});};
+                }
+            }
             if(!audios.length){audios=[['default','Default audio (no alternate tracks exposed)']];a='default';chooseA=()=>{};}
             if(!captions.length){captions=[['off','No subtitles available']];c='off';}
             refreshSources();rows('quality',qualities,q,chooseQ);rows('audio',audios,a,chooseA);rows('captions',captions,c,chooseC);
@@ -3241,8 +4693,33 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
             captionsButton.title=captions.length<2?'No subtitles available':'Subtitles';
             if(!pane.hidden&&paneMode==='captions'&&captionsButton.disabled)closePane();
         }
+        function clearLocalSubtitle(){
+            ++subtitleGeneration;
+            if(localSubtitle){localSubtitle.track.mode='disabled';localSubtitle.remove();localSubtitle=null;}
+            if(localSubtitleURL){URL.revokeObjectURL(localSubtitleURL);localSubtitleURL=null;}
+        }
+        function subtitleVtt(raw){
+            const clean=raw.replace(/^\uFEFF/,'').replace(/\r\n?/g,'\n');
+            if(/^WEBVTT(?:\s|$)/.test(clean))return clean;
+            if(!/\d{2}:\d{2}:\d{2}[,.]\d{3}\s+-->/.test(clean))throw Error('Invalid SRT or WebVTT subtitle file.');
+            return 'WEBVTT\n\n'+clean.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g,'$1.$2');
+        }
+        el('subtitle-import').addEventListener('click',()=>el('subtitle-file').click());
+        el('subtitle-file').addEventListener('change',async()=>{
+            const input=el('subtitle-file'),file=input.files?.[0];input.value='';if(!file)return;
+            if(file.size>5*1024*1024){alert('Subtitle file exceeds 5 MB.');return;}
+            const generation=subtitleGeneration;
+            try{
+                const content=subtitleVtt(await file.text());if(generation!==subtitleGeneration)return;
+                clearLocalSubtitle();
+                localSubtitleURL=URL.createObjectURL(new Blob([content],{type:'text/vtt'}));
+                const track=document.createElement('track');track.kind='subtitles';track.label=file.name;track.src=localSubtitleURL;localSubtitle=track;
+                track.addEventListener('error',()=>{if(localSubtitle===track){clearLocalSubtitle();refreshTracks();alert('Unable to load subtitle file.');}});
+                video.append(track);track.track.mode='hidden';refreshTracks();
+            }catch(e){alert(e.message||'Unable to read subtitle file.');}
+        });
         function setBackend(type,value){
-            backendType=type;backend=value;selectedQuality='auto';captionDisabled=true;audioChosen=false;
+            clearLocalSubtitle();backendType=type;backend=value;selectedQuality='auto';captionDisabled=true;captionWanted=null;audioChosen=false;
             refreshTracks();
         }
         frame.addEventListener('pointermove',event=>{lastPointer=event.pointerType||'mouse';showChrome();});
@@ -3255,13 +4732,23 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
         for(const event of ['play','pause','ended','volumechange'])video.addEventListener(event,updateButtons);
         let trackRefreshPending=false;
         function scheduleTrackRefresh(){if(trackRefreshPending)return;trackRefreshPending=true;setTimeout(()=>{trackRefreshPending=false;refreshTracks();},0);}
-        for(const event of ['loadedmetadata','loadeddata','canplay','playing'])video.addEventListener(event,scheduleTrackRefresh);
-        for(const list of [video.textTracks,video.audioTracks])for(const event of ['addtrack','removetrack','change'])list?.addEventListener?.(event,scheduleTrackRefresh);
+        const observedTrackLists=new WeakSet();
+        function observeTrackLists(){
+            for(const list of [video.textTracks,video.audioTracks]){
+                if(!list||observedTrackLists.has(list))continue;
+                observedTrackLists.add(list);
+                for(const event of ['addtrack','removetrack','change'])list.addEventListener?.(event,scheduleTrackRefresh);
+            }
+        }
+        function lateTracks(){observeTrackLists();scheduleTrackRefresh();}
+        for(const event of ['loadeddata','canplay','playing'])video.addEventListener(event,lateTracks);
+        video.addEventListener('loadedmetadata',()=>{lateTracks();for(const delay of [250,1000,3000])setTimeout(lateTracks,delay);});
+        observeTrackLists();
         action.addEventListener('click',togglePlayback);play.addEventListener('click',togglePlayback);
         mute.addEventListener('click',toggleMute);
-        volume.addEventListener('input',()=>{video.volume=Number(volume.value);video.muted=video.volume===0;updateButtons();showChrome();});
-        progress.addEventListener('input',()=>{scrubbing=true;paintRange();const pos=Number(progress.value)/1000*video.duration;time.textContent=clock(pos)+' / '+clock(video.duration);});
-        progress.addEventListener('change',()=>{try{if(Number.isFinite(video.duration))video.currentTime=Number(progress.value)/1000*video.duration;}catch{}scrubbing=false;updateProgress();showChrome();});
+        volume.addEventListener('input',()=>{const value=Number(volume.value);if(remoteMode()){if(remotePlayer.canControlVolume){remotePlayer.volumeLevel=value;remoteController.setVolumeLevel();if(value>0&&remotePlayer.isMuted)remoteController.muteOrUnmute();}}else{video.volume=value;video.muted=video.volume===0;}updateButtons();showChrome();});
+        progress.addEventListener('input',()=>{scrubbing=true;paintRange();const duration=mediaDuration(),pos=Number(progress.value)/1000*duration;time.textContent=clock(pos)+' / '+clock(duration);});
+        progress.addEventListener('change',()=>{try{const duration=mediaDuration();if(Number.isFinite(duration)){const position=Number(progress.value)/1000*duration;if(remoteMode())castSeek(position);else video.currentTime=position;}}catch{}scrubbing=false;updateProgress();showChrome();});
         progress.addEventListener('blur',()=>{scrubbing=false;updateProgress();});
         el('back').addEventListener('click',()=>{seek(-10);showChrome();});
         el('forward').addEventListener('click',()=>{seek(10);showChrome();});
@@ -3338,10 +4825,10 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
                 try{if(signal.aborted)throw Error('Cancelled');await ff.load({classWorkerURL:worker,coreURL:'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/esm/ffmpeg-core.js',wasmURL:'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/esm/ffmpeg-core.wasm'});
                 downloadPercent(85);await ff.writeFile('video',new Uint8Array(await new Blob(chunks).arrayBuffer()));await ff.writeFile('audio',new Uint8Array(await new Blob(ac).arrayBuffer()));
                 downloadPercent(85);const code=await ff.exec(['-i','video','-i','audio','-map','0:v:0','-map','1:a:0','-c','copy','output.mp4']);if(code!==0)throw Error('MP4 merging failed: incompatible codecs.');
-                const data=await ff.readFile('output.mp4');if(signal.aborted)throw Error('Cancelled');offerVideo(new Blob([data],{type:'video/mp4'}),'GameChanger-video.mp4');
+                const data=await ff.readFile('output.mp4');if(signal.aborted)throw Error('Cancelled');offerVideo(new Blob([data],{type:'video/mp4'}),downloadFilename(externalPageTitle(),'mp4'));
                 }finally{signal.removeEventListener('abort',abort);ff.terminate();URL.revokeObjectURL(worker);}return;
             }
-            offerVideo(new Blob(chunks,{type:init?'video/mp4':'video/mp2t'}),'GameChanger-video.'+(init?'mp4':'ts'));
+            offerVideo(new Blob(chunks,{type:init?'video/mp4':'video/mp2t'}),downloadFilename(externalPageTitle(),init?'mp4':'ts'));
         }
         downloadButton.addEventListener('click',async()=>{
             if(downloadJob){downloadJob.abort();return;}
@@ -3354,12 +4841,9 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
                 finally{downloadJob=null;downloadButton.innerHTML=original;downloadButton.title=title;if(label===null)downloadButton.removeAttribute('aria-label');else downloadButton.setAttribute('aria-label',label);}
                 return;
             }
-            if(engine!=='native'||detected(source,current.dataset.mime)!=='native'||!knownDirect(source,current.dataset.mime)){
-                window.alert('This format requires server-side merging.');return;
-            }
-            const url=new URL(active,location.href);
+            const url=new URL(current.dataset.downloadUrl||active,location.href);
             if(url.origin===location.origin&&url.searchParams.get('view')==='media')url.searchParams.set('download','1');
-            const link=document.createElement('a');link.href=url.href;link.download='';link.target='_blank';link.rel='noopener noreferrer';
+            const link=document.createElement('a');link.href=url.href;link.download=downloadFilename(externalPageTitle(),downloadExtension(source,current.dataset.mime));link.target='_blank';link.rel='noopener noreferrer';
             document.body.append(link);link.click();link.remove();
         });
         // Export the active HTTP media route, never a MediaSource blob.
@@ -3396,32 +4880,155 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
         el('copy-url').addEventListener('click',async()=>{
             try{externalInput.value=externalPlaybackUrl();await navigator.clipboard.writeText(externalInput.value);externalStatus.textContent='Copied raw URL. VLC may display the ticket instead of the title; use the named M3U for title metadata.';}catch(e){externalInput.focus();externalInput.select();externalStatus.textContent='Press Ctrl+C to copy the selected URL.';}
         });
-        // Google Cast default media receiver; native Remote Playback is a fallback.
-        let castReady=false;
-        const castButton=el('cast');
-        // The local chrome variable is a DOM element; use window.chrome for Cast SDK.
-        window.__onGCastApiAvailable=available=>{
-            if(!available)return;
-            try{window.cast.framework.CastContext.getInstance().setOptions({receiverApplicationId:window.chrome.cast.media.DEFAULT_MEDIA_RECEIVER_APP_ID,autoJoinPolicy:window.chrome.cast.AutoJoinPolicy.ORIGIN_SCOPED});castReady=true;}catch{}
-        };
-        const castScript=document.createElement('script');castScript.nonce=scriptNonce;castScript.async=true;castScript.src='https://www.gstatic.com/cv/js/sender/v1/cast_sender.js?loadCastFramework=1';document.head.append(castScript);
-        castButton.addEventListener('click',async()=>{
-            try{
-                const url=externalMedia();
-                if(castReady){
-                    const ctx=window.cast.framework.CastContext.getInstance();
-                    if(!ctx.getCurrentSession())await ctx.requestSession();
-                    const session=ctx.getCurrentSession();if(!session)return;
-                    const mime=engine==='hls'?'application/vnd.apple.mpegurl':engine==='dash'?'application/dash+xml':engine==='ts'?'video/mp2t':(current.dataset.mime||'video/mp4');
-                    const media=new window.chrome.cast.media.MediaInfo(url,mime);media.streamType=window.chrome.cast.media.StreamType.BUFFERED;
-                    const request=new window.chrome.cast.media.LoadRequest(media);request.currentTime=Number(video.currentTime)||0;request.autoplay=true;
-                    await session.loadMedia(request);video.pause();return;
+        // Google Cast: the receiver opens an authorized media URL itself.
+        // Never pass a browser-only session ticket or a MediaSource blob.
+        function castMedia(){
+            if(!current||!active)throw Error('Select a video source first.');
+            const mime=streamHint(engine,current.dataset.mime,current.dataset.url).toLowerCase();
+            if(engine==='dash'){
+                if(current.dataset.directAllowed!=='1')throw Error('This DASH source requires browser-only authorization and cannot be cast.');
+                const url=new URL(current.dataset.url);
+                if(url.protocol!=='https:'||url.username||url.password)throw Error('This source cannot be cast.');
+                return {url:url.href,mime:'application/dash+xml'};
+            }
+            if(!['application/vnd.apple.mpegurl','video/mp4','video/webm','audio/mp4','audio/mpeg'].includes(mime))
+                throw Error('This source format is not supported for TV casting. Try an HLS or MP4 source.');
+            const url=new URL(externalPlaybackUrl());
+            if(url.protocol!=='https:')throw Error('Open GameChanger OTT over HTTPS to cast.');
+            // The installed stream endpoint supports signed external tickets and
+            // rewrites HLS children. Use its canonical path for TV HTTP clients.
+            url.pathname=url.pathname.replace(/(\/stream\.php)\/.*$/,'$1');
+            url.searchParams.set('cast','1');
+            return {url:url.href,mime};
+        }
+        function syncCast(){
+            if(!remoteMode())return;
+            const r=remotePlayer;
+            if(!r.isConnected){if(castLoaded||!castContext.getCurrentSession())resumeLocalFromCast();return;}
+            if(r.isMediaLoaded&&r.playerState!=='IDLE'){
+                if(r.mediaInfo?.contentId&&r.mediaInfo.contentId!==castContentId){
+                    if(castLoaded)resumeLocalFromCast();return;
                 }
-                if(video.remote&&typeof video.remote.prompt==='function'){await video.remote.prompt();return;}
-                if(typeof video.webkitShowPlaybackTargetPicker==='function'){video.webkitShowPlaybackTargetPicker();return;}
-                throw Error('Casting unavailable. Use Chrome or Edge with a compatible Cast receiver, or your browser’s Cast menu.');
-            }catch(e){window.alert('Cast: '+(e.message||String(e)));}
+                castLoaded=true;
+                if(Number.isFinite(r.currentTime)&&r.currentTime>=0)castPosition=r.currentTime;
+                if(Number.isFinite(r.duration)&&r.duration>0)castDuration=r.duration;
+                castPaused=r.isPaused===true;
+            }
+            const state=r.playerState;
+            const label=castFinished?'Finished on '+castDevice:'Casting to '+castDevice+(state==='BUFFERING'?' · Buffering':castPaused?' · Paused':'');
+            if(castState.textContent!==label){castState.textContent=label;status.textContent=label;}
+            updateButtons();updateProgress();
+            if(castLoaded)frame.dispatchEvent(new CustomEvent('gc:cast-progress',{detail:{seconds:castPosition,duration:castDuration,ended:castFinished}}));
+        }
+        function resumeLocalFromCast(){
+            if(!castActive)return;
+            const source=castSource,position=castPosition,paused=castPaused||castFinished;
+            frame.dispatchEvent(new CustomEvent('gc:cast-progress',{detail:{seconds:position,duration:castDuration,ended:castFinished}}));
+            if(castPoll!==null){clearInterval(castPoll);castPoll=null;}
+            castActive=false;castLoaded=false;castFinished=false;castSource=null;castSession=null;castContentId='';delete frame.dataset.gcCasting;
+            castButton.setAttribute('aria-pressed','false');castButton.title='Cast video to TV';castButton.setAttribute('aria-label',castButton.title);
+            castState.hidden=true;mode='ready';engineSelect.disabled=autoSwitch.disabled=false;retry.disabled=false;
+            refreshTracks();updateButtons();
+            if(source)void open(source,position,true,null,false,false,paused);
+        }
+        function suspendLocalForCast(){
+            // The receiver accepted the load: stop the local stream and its
+            // timers without losing the selected source or the Cast session.
+            castActive=true;castAcceptedAt=Date.now();castFinished=false;frame.dataset.gcCasting='1';++run;resetting=true;
+            clearTimeout(timer);clearTimeout(stallTimer);clearTimeout(nextTimer);timer=stallTimer=nextTimer=null;
+            if(destroy){try{destroy();}catch{}destroy=null;}
+            video.pause();video.removeAttribute('src');video.load();
+            started=false;failure=false;resetting=false;
+            closePane();refreshTracks();engineSelect.disabled=autoSwitch.disabled=retry.disabled=true;
+            mode='casting';frame.classList.remove('gc-loading');center.hidden=true;spinner.hidden=true;action.hidden=true;
+            transport.hidden=false;ui.classList.remove('gc-busy');
+            castButton.setAttribute('aria-pressed','true');castButton.title='Stop casting';castButton.setAttribute('aria-label',castButton.title);
+            castState.hidden=false;castState.textContent='Casting to '+castDevice;status.textContent=castState.textContent;
+            updateButtons();updateProgress();showChrome();
+            castPoll=setInterval(onRemoteState,1000);
+        }
+        function initCast(available){
+            if(!available||castReady)return;
+            try{
+                const framework=window.cast.framework;
+                castContext=framework.CastContext.getInstance();
+                castContext.setOptions({receiverApplicationId:window.chrome.cast.media.DEFAULT_MEDIA_RECEIVER_APP_ID,autoJoinPolicy:window.chrome.cast.AutoJoinPolicy.ORIGIN_SCOPED});
+                remotePlayer=new framework.RemotePlayer();
+                remoteController=new framework.RemotePlayerController(remotePlayer);
+                remoteController.addEventListener(framework.RemotePlayerEventType.ANY_CHANGE,syncCast);
+                castContext.addEventListener(framework.CastContextEventType.SESSION_STATE_CHANGED,event=>{
+                    if(castActive&&[framework.SessionState.SESSION_ENDED,framework.SessionState.SESSION_START_FAILED].includes(event.sessionState))resumeLocalFromCast();
+                });
+                castReady=true;
+            }catch{castReady=false;}
+        }
+        window.__onGCastApiAvailable=initCast;
+        if(window.cast?.framework&&window.chrome?.cast?.isAvailable)initCast(true);
+        else{const castScript=document.createElement('script');castScript.nonce=scriptNonce;castScript.async=true;castScript.src='https://www.gstatic.com/cv/js/sender/v1/cast_sender.js?loadCastFramework=1';document.head.append(castScript);}
+        castButton.addEventListener('click',async()=>{
+            if(castPending)return;
+            if(castActive){
+                try{castContext.endCurrentSession(true);resumeLocalFromCast();}
+                catch(e){window.alert('Cast: '+(e.message||String(e)));}
+                return;
+            }
+            if(!castReady){
+                try{
+                    if(video.remote&&typeof video.remote.prompt==='function'){await video.remote.prompt();return;}
+                    if(typeof video.webkitShowPlaybackTargetPicker==='function'){video.webkitShowPlaybackTargetPicker();return;}
+                    throw Error('Casting unavailable. Open GameChanger OTT in Chrome on the same network as a compatible Google Cast TV.');
+                }catch(e){window.alert('Cast: '+(e.message||String(e)));}
+                return;
+            }
+            castPending=true;castButton.disabled=true;
+            let source=null,position=0,wasPaused=true,loading=false;
+            try{
+                if(!current||!active)throw Error('Select a video source first.');
+                if(!castContext.getCurrentSession())await castContext.requestSession();
+                const session=castContext.getCurrentSession();if(!session)return;
+                const mediaRoute=castMedia();
+                source=current;position=Number(video.currentTime)||rememberPosition();wasPaused=video.paused;
+                const media=new window.chrome.cast.media.MediaInfo(mediaRoute.url,mediaRoute.mime);
+                media.streamType=window.chrome.cast.media.StreamType.BUFFERED;
+                if(window.chrome.cast.media.GenericMediaMetadata){
+                    media.metadata=new window.chrome.cast.media.GenericMediaMetadata();
+                    media.metadata.title=externalPageTitle();
+                    const poster=document.querySelector('.gc-now-poster')?.src;
+                    if(poster&&poster.startsWith('https://')&&window.chrome.cast.Image)media.metadata.images=[new window.chrome.cast.Image(poster)];
+                }
+                const request=new window.chrome.cast.media.LoadRequest(media);request.currentTime=position;request.autoplay=true;
+                castHandoff=loading=true;video.pause();
+                await session.loadMedia(request);
+                if(castContext.getCurrentSession()!==session)throw Error('The television disconnected before playback started.');
+                castSource=source;castSession=session;castContentId=mediaRoute.url;castPosition=position;castDuration=Number(video.duration)||0;castPaused=false;castLoaded=false;
+                castDevice=session.getCastDevice()?.friendlyName||'TV';
+                castHandoff=false;suspendLocalForCast();syncCast();
+            }catch(e){
+                castHandoff=false;
+                if(loading&&source&&!castActive)void open(source,position,true,null,false,false,wasPaused);
+                if(e?.code!=='cancel'&&e?.code!=='CANCEL')window.alert('Cast: '+(e?.description||e?.message||String(e)));
+            }finally{castHandoff=false;castPending=false;castButton.disabled=false;}
         });
+        // A receiver can finish or error without changing its connection.
+        // Preserve the last known position and restore local playback on error.
+        function onRemoteState(){
+            if(!remoteMode())return;
+            const media=castSession?.getMediaSession?.();
+            const reason=media?.idleReason;
+            if(!castLoaded&&Date.now()-castAcceptedAt>30000){
+                try{castContext.endCurrentSession(true);}catch{}resumeLocalFromCast();window.alert('The TV did not start the video. Local playback was restored.');return;
+            }
+            if(remotePlayer.playerState==='IDLE'){
+                if(reason==='ERROR'||reason==='CANCELLED'||reason==='INTERRUPTED'){
+                    try{castContext.endCurrentSession(true);}catch{}resumeLocalFromCast();return;
+                }
+                if(!castFinished&&reason==='FINISHED'){
+                    castFinished=true;castPosition=castDuration||castPosition;castPaused=true;
+                    frame.dispatchEvent(new CustomEvent('gc:cast-progress',{detail:{seconds:castPosition,duration:castDuration,ended:true}}));
+                    castState.textContent='Finished on '+castDevice;updateButtons();updateProgress();
+                }
+            }
+        }
         full.addEventListener('click',()=>void toggleFullscreen());
         document.addEventListener('fullscreenchange',refreshFullscreen);
         document.addEventListener('webkitfullscreenchange',refreshFullscreen);
@@ -3439,7 +5046,7 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
         // Pointer activation should not retain focus and prevent mouse idle hide.
         ui.addEventListener('click',event=>{if(event.detail>0&&event.target.closest('button,a'))event.target.closest('button,a').blur();});
         ui.classList.add('gc-busy');video.controls=false;ui.hidden=false;frame.classList.add('gc-embed-ready');updateButtons();updateProgress();refreshTracks();showChrome();
-        return {setStatus,setBackend,refreshTracks,setSource:refreshSources,clear(){clearTimeout(hideTimer);backend=null;}};
+        return {setStatus,setBackend,refreshTracks,setSource:refreshSources,seekRemote(delta){if(!remoteMode())return false;castSeek(castPosition+delta);return true;},clear(){clearTimeout(hideTimer);backend=null;}};
     }
     const embedUI=setupEmbedControls();
     function report(message,terminal=false){
@@ -3564,10 +5171,11 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
     function nextSource(){
         const n=buttons.indexOf(current);
         const order=buttons.slice(n+1).concat(buttons.slice(0,n+1));
-        return order.find(b=>!attempted.has(b))||null;
+        const available=order.filter(b=>!attempted.has(b)&&b.dataset.runtimeRejected!=='1');
+        return available.find(b=>b.dataset.matchStatus==='matched')||available[0]||null;
     }
     function fail(message,id){
-        if(id!==run||failure)return;
+        if(id!==run||failure||castActive||castHandoff)return;
         if(current&&directRoute&&!routeTried.has(current)){
             const button=current,position=rememberPosition();routeTried.add(button);
             report('Direct playback failed; trying the signed media gateway…');
@@ -3583,13 +5191,17 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
                 if(id!==run||!failure)return;
                 if(!autoSwitch.checked){report(message+' Auto switch disabled. Choose a source or retry.');return;}
                 engineSelect.value='auto';void open(next,position,false);
-            },800);
+            },150);
+        }else if(autoSwitch.checked&&discoveryPending){
+            report('Selecting additional playback sources…');
+        }else if(autoSwitch.checked&&lookupURL&&recoverStable()){
+            return;
         }else{
             report(message+(autoSwitch.checked?' All available sources have been tried.':' Auto switch is off.')+' Choose another engine or retry.',true);
         }
     }
     function startStallWatch(){
-        if(stallTimer||!current||resetting||failure||video.paused||video.ended)return;
+        if(stallTimer||!current||resetting||failure||castActive||castHandoff||video.paused||video.ended)return;
         const id=run;
         stallTimer=setTimeout(()=>{
             stallTimer=null;
@@ -3613,8 +5225,10 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
         void open(button,position,false,'hls');
         return true;
     }
-    async function tryPlay(id){
-        if(id!==run||failure)return;
+    async function tryPlay(id,manual=false){
+        if(id!==run||failure||castActive||castHandoff)return;
+        if(holdPlayback&&!manual){clearTimeout(timer);timer=null;report('Ready — press Play in the video player.');return;}
+        holdPlayback=false;
         try{await video.play();}
         catch(e){
             if(id!==run||failure)return;
@@ -3627,8 +5241,11 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
         if(id!==run)return;
         video.src=url;video.load();void tryPlay(id);
     }
-    async function open(button,position=0,newCycle=true,forcedEngine=null,manualLanguage=false,forceGateway=false){
-        const id=++run;reset();current=button;
+    async function open(button,position=0,newCycle=true,forcedEngine=null,manualLanguage=false,forceGateway=false,startPaused=false){
+        if(castActive||castHandoff)return;
+        if(!button||button.dataset.runtimeRejected==='1')return;
+        const id=++run;reset();current=button;holdPlayback=startPaused;
+        if(lookupFrame)lookupFrame.dataset.gcRuntimeRejected='0';
         embedUI?.setSource();
         if(newCycle){attempted=new Set();routeTried=new Set();}attempted.add(button);
         resumeAt=Math.max(0,Number(position)||0);lastPosition=resumeAt;
@@ -3668,9 +5285,19 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
         // Unknown formats use native playback, then one HLS format fallback.
         if(!forcedEngine&&selected==='auto'&&engine==='native'&&!knownDirect(sourceUrl,button.dataset.mime))opaqueHlsFallback=true;
         const language=String(button.dataset.language||'Unknown').slice(0,80);
-        report(manualLanguage?'Loading selected language: '+language+'…':'Opening source '+(buttons.indexOf(button)+1)+'/'+buttons.length+' · '+engine.toUpperCase()+'…');
+        report(manualLanguage?'Loading selected language: '+language+'…':'Opening video…');
         const startupTimeout=directRoute?20000:(url.origin===location.origin?95000:(embedUI?25000:35000));
-        timer=setTimeout(()=>{if(id===run&&!started&&!failure)fail('The source did not start within '+(startupTimeout/1000)+' seconds.',id);},startupTimeout);
+        const startupDeadline=performance.now()+startupTimeout;
+        const checkStartup=()=>{
+            if(id!==run||started||failure)return;
+            const remaining=startupDeadline-performance.now();
+            if(remaining<=0){fail('The source did not start within '+(startupTimeout/1000)+' seconds.',id);return;}
+            if(lookupURL&&autoSwitch.checked&&nextSource()&&video.readyState===0){
+                fail('The source is taking too long to respond.',id);return;
+            }
+            timer=setTimeout(checkStartup,Math.max(1,remaining));
+        };
+        timer=setTimeout(checkStartup,lookupURL?Math.min(startupTimeout,22000):startupTimeout);
         try{
             if(engine==='native'){connectNative(active,id);return;}
             if(engine==='hls'){
@@ -3682,7 +5309,7 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
                 if(!Hls.isSupported()){if(video.canPlayType('application/vnd.apple.mpegurl')||video.canPlayType('application/x-mpegURL')){connectNative(active,id);return;}throw new Error('This browser does not support HLS media extensions.');}
                 const h=new Hls({
                     enableWorker:true,enableSoftwareAES:true,lowLatencyMode:false,enableCEA708Captions:true,enableWebVTT:true,renderTextTracksNatively:true,
-                    backBufferLength:30,maxBufferLength:50,maxMaxBufferLength:80,maxBufferHole:0.5,
+                    backBufferLength:30,maxBufferLength:60,maxMaxBufferLength:120,maxBufferHole:0.5,
                     appendErrorMaxRetry:3,nudgeMaxRetry:5,manifestLoadingTimeOut:directRoute?18000:85000,manifestLoadingMaxRetry:1,
                     fragLoadPolicy:{default:{maxTimeToFirstByteMs:10000,maxLoadTimeMs:30000,
                         timeoutRetry:{maxNumRetry:2,retryDelayMs:500,maxRetryDelayMs:15000},
@@ -3696,9 +5323,9 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
                     const http=Number(data.response?.code||0);
                     fail('HLS failed ('+shortCode(data.details||data.type||'error')+(http?' / HTTP '+http:'')+'). Check source availability, gateway access and browser codecs.',id);
                 });
-                h.on(Hls.Events.MANIFEST_PARSED,()=>{if(id!==run)return;embedUI?.setBackend('hls',h);void tryPlay(id);});
-                if(embedUI)for(const event of [Hls.Events.AUDIO_TRACKS_UPDATED,Hls.Events.SUBTITLE_TRACKS_UPDATED,Hls.Events.LEVELS_UPDATED,Hls.Events.AUDIO_TRACK_SWITCHED,Hls.Events.SUBTITLE_TRACK_SWITCH,Hls.Events.LEVEL_LOADED,Hls.Events.NON_NATIVE_TEXT_TRACKS_FOUND])if(event)h.on(event,()=>{if(id===run)embedUI.refreshTracks();});
-                h.loadSource(active);h.attachMedia(video);return;
+                h.on(Hls.Events.MANIFEST_PARSED,()=>{if(id!==run)return;embedUI?.refreshTracks();void tryPlay(id);});
+                if(embedUI)for(const event of [Hls.Events.AUDIO_TRACKS_UPDATED,Hls.Events.SUBTITLE_TRACKS_UPDATED,Hls.Events.LEVELS_UPDATED,Hls.Events.AUDIO_TRACK_SWITCHED,Hls.Events.SUBTITLE_TRACK_SWITCH,Hls.Events.LEVEL_LOADED,Hls.Events.NON_NATIVE_TEXT_TRACKS_FOUND,Hls.Events.SUBTITLE_TRACK_LOADED,Hls.Events.MEDIA_ATTACHED,Hls.Events.LEVEL_SWITCHED])if(event)h.on(event,()=>{if(id===run)embedUI.refreshTracks();});
+                embedUI?.setBackend('hls',h);h.loadSource(active);h.attachMedia(video);return;
             }
             if(engine==='dash'){
                 const dash=await library('dash');if(id!==run)return;
@@ -3706,9 +5333,9 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
                 const player=dash.MediaPlayer().create();
                 destroy=()=>player.reset();
                 player.on(dash.MediaPlayer.events.ERROR,e=>fail('DASH playback failed (code '+(shortCode(e?.error?.code)||'unknown')+'). Check provider CORS and codec support.',id));
-                player.on(dash.MediaPlayer.events.STREAM_INITIALIZED,()=>{if(id!==run)return;embedUI?.setBackend('dash',player);void tryPlay(id);});
+                player.on(dash.MediaPlayer.events.STREAM_INITIALIZED,()=>{if(id!==run)return;embedUI?.refreshTracks();void tryPlay(id);});
                 if(embedUI)for(const event of [dash.MediaPlayer.events.TEXT_TRACKS_ADDED,dash.MediaPlayer.events.TRACK_CHANGE_RENDERED,dash.MediaPlayer.events.PERIOD_SWITCH_COMPLETED])if(event)player.on(event,()=>{if(id===run)embedUI.refreshTracks();});
-                player.initialize(video,active,false);return;
+                embedUI?.setBackend('dash',player);player.initialize(video,active,false);return;
             }
             if(engine==='ts'||engine==='flv'){
                 const mpegts=await library('ts');if(id!==run)return;
@@ -3722,9 +5349,22 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
         }catch(e){if(id===run)fail(e instanceof Error?e.message:'Unable to initialize the playback engine.',id);}
     }
     buttons.forEach(button=>button.addEventListener('click',()=>void open(button,rememberPosition(),true)));
-    retry.addEventListener('click',()=>{if(current){if(embedUI&&status.dataset.silent==='1'){engineSelect.value='auto';void open(buttons[0],rememberPosition(),true);}else void open(current,rememberPosition(),true);}});
+    retry.addEventListener('click',()=>{
+        if(castActive||castHandoff)return;
+        if(current?.dataset.runtimeRejected==='1'&&lookupFrame?.dataset.retryUrl){window.location.assign(lookupFrame.dataset.retryUrl);return;}
+        if((!current||failure)&&lookupFrame?.dataset.retryUrl&&lookupFrame.dataset.fullSearch!=='1'){
+            window.location.assign(lookupFrame.dataset.retryUrl);return;
+        }
+        if(lookupURL&&!discoveryPending&&(!current||failure)){
+            if(current){++run;reset();current=null;active=null;}
+            buttons.splice(0);sourceKeys.clear();document.querySelectorAll('.play-source').forEach(b=>b.remove());
+            attempted=new Set();routeTried=new Set();void discover();return;
+        }
+        if(current){if(embedUI&&status.dataset.silent==='1'){engineSelect.value='auto';void open(buttons[0],rememberPosition(),true);}else void open(current,rememberPosition(),true);}
+    });
     engineSelect.addEventListener('change',()=>{if(current)void open(current,rememberPosition(),true);});
     function seek(delta){
+        if(embedUI?.seekRemote(delta)||castHandoff)return;
         if(!Number.isFinite(video.currentTime))return;
         try{
             let target=Math.max(0,video.currentTime+delta);
@@ -3738,21 +5378,22 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
     video.addEventListener('loadedmetadata',()=>{video.playbackRate=Number(speed.value)||1;restorePosition();});
     video.addEventListener('canplay',()=>{if(!resetting){restorePosition();if(!video.paused&&video.readyState>=3&&started)report('Playing source '+(buttons.indexOf(current)+1)+'/'+buttons.length+' · '+engine.toUpperCase());}});
     video.addEventListener('timeupdate',()=>{if(!resetting&&started&&Number.isFinite(video.currentTime)&&video.currentTime!==lastPosition){lastPosition=video.currentTime;clearTimeout(stallTimer);stallTimer=null;if(!video.paused&&video.readyState>=3&&status.textContent.startsWith('Buffering'))report('Playing source '+(buttons.indexOf(current)+1)+'/'+buttons.length+' · '+engine.toUpperCase());}});
-    video.addEventListener('playing',()=>{if(!current||resetting)return;started=true;failure=false;clearTimeout(timer);clearTimeout(stallTimer);clearTimeout(nextTimer);timer=stallTimer=nextTimer=null;restorePosition();publishStream(reported||active,current.dataset.mime||'',engine,current.dataset.language||'Unknown','playing');report('Playing source '+(buttons.indexOf(current)+1)+'/'+buttons.length+' · '+engine.toUpperCase());});
-    video.addEventListener('waiting',()=>{if(current&&!resetting&&!failure){report('Buffering · '+engine.toUpperCase()+'…');startStallWatch();}});
+    video.addEventListener('playing',()=>{if(!current||resetting||castActive||castHandoff)return;started=true;everPlayed=true;rememberWorkingProvider();failure=false;clearTimeout(timer);clearTimeout(stallTimer);clearTimeout(nextTimer);timer=stallTimer=nextTimer=null;restorePosition();publishStream(reported||active,current.dataset.mime||'',engine,current.dataset.language||'Unknown','playing');report('Playing source '+(buttons.indexOf(current)+1)+'/'+buttons.length+' · '+engine.toUpperCase());});
+    video.addEventListener('waiting',()=>{if(current&&!resetting&&!failure&&!castActive&&!castHandoff){report('Buffering · '+engine.toUpperCase()+'…');startStallWatch();}});
     video.addEventListener('stalled',startStallWatch);
-    video.addEventListener('pause',()=>{if(current&&started&&!resetting&&!failure&&!video.ended){clearTimeout(stallTimer);stallTimer=null;report('Paused');}});
-    video.addEventListener('ended',()=>{clearTimeout(timer);clearTimeout(stallTimer);clearTimeout(nextTimer);timer=stallTimer=nextTimer=null;if(current)report('Playback ended.');});
+    video.addEventListener('pause',()=>{if(current&&started&&!resetting&&!failure&&!video.ended&&!castActive&&!castHandoff){clearTimeout(stallTimer);stallTimer=null;report('Paused');}});
+    video.addEventListener('ended',()=>{clearTimeout(timer);clearTimeout(stallTimer);clearTimeout(nextTimer);timer=stallTimer=nextTimer=null;if(current&&!castActive&&!castHandoff)report('Playback ended.');});
     video.addEventListener('error',()=>{
-        if(!current||resetting||failure||!video.error)return;
+        if(!current||resetting||failure||castActive||castHandoff||!video.error)return;
         if(video.error.code===4&&tryOpaqueHls(run))return;
         const errors={1:'Playback was interrupted',2:'Media network request failed',3:'The browser could not decode this video',4:'The browser does not support this source or the provider refused the media request'};
         fail((errors[video.error.code]||'Media playback failed')+' (media error '+video.error.code+').',run);
     });
-    window.addEventListener('pagehide',()=>{++run;reset();});
+    window.addEventListener('pagehide',()=>{++run;++lookupRun;lookupController?.abort();clearDiscoveryTimers();reset();});
     // PHP supplies sources ranked by language, then reported size.
-    const defaultSource=buttons[0];
+    const defaultSource=preferredSource(buttons);
     if(defaultSource)void open(defaultSource,Number(video.parentNode?.dataset?.start)||0,true);
+    else if(lookupURL)void discover();
 })();
 </script>
 <script nonce="<?=gv_e($nonce)?>">
@@ -3834,5 +5475,63 @@ body.player-only main.wrap.watch-wrap{padding:0;margin:0}
     }
 })();
 </script>
+<?php if($gcCinematic):?>
+<script nonce="<?=gv_e($nonce)?>">
+(() => {
+    const ambient=document.getElementById('gc-page-ambient');
+    if(!ambient)return;
+    const carousel=document.getElementById('gc-home-hero');
+    const heroArt=()=>carousel?.querySelector('.hero-slide:not([hidden]) .hero-art')||document.querySelector('.gc-feature .hero-art');
+    const posterArt=()=>document.querySelector('main .poster-image img');
+    const imageSource=()=>{
+        const hero=heroArt();
+        if(hero?.getAttribute('src'))return hero.getAttribute('src');
+        if(ambient.dataset.src)return ambient.dataset.src;
+        return posterArt()?.getAttribute('src')||'';
+    };
+    let requested=null,generation=0,active=null;
+    const retire=img=>{
+        if(!img)return;
+        img.classList.remove('gc-ambient-visible');
+        setTimeout(()=>img.remove(),520);
+    };
+    const select=()=>{
+        const source=imageSource();
+        if(source===requested)return;
+        requested=source;
+        const ticket=++generation;
+        if(!source){retire(active);active=null;return;}
+        // Artwork URLs are taken exclusively from the existing rendered catalog/hero.
+        try{if(new URL(source,location.href).protocol!=='https:'){retire(active);active=null;return;}}catch{retire(active);active=null;return;}
+        const image=new Image();
+        image.alt='';image.decoding='async';image.referrerPolicy='no-referrer';
+        let settled=false;
+        const failed=()=>{
+            if(settled)return;settled=true;
+            if(ticket===generation){retire(active);active=null;}
+        };
+        const loaded=()=>{
+            if(settled)return;
+            if(!image.naturalWidth){failed();return;}
+            settled=true;
+            if(ticket!==generation)return;
+            ambient.append(image);
+            requestAnimationFrame(()=>requestAnimationFrame(()=>{
+                if(ticket!==generation){image.remove();return;}
+                const previous=active;active=image;
+                image.classList.add('gc-ambient-visible');
+                retire(previous);
+            }));
+        };
+        image.addEventListener('load',loaded,{once:true});
+        image.addEventListener('error',failed,{once:true});
+        image.src=source;
+        if(image.complete&&image.naturalWidth)loaded();
+    };
+    select();
+    if(carousel)new MutationObserver(select).observe(carousel,{subtree:true,attributes:true,attributeFilter:['hidden']});
+})();
+</script>
+<?php endif;?>
 </body>
 </html>
