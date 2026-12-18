@@ -1,0 +1,3838 @@
+<?php
+declare(strict_types=1);
+
+const GV_VERSION = '1.0.85';
+const GV_ADDON_BATCH_SIZE = 8;
+const GV_STREAM_TIMEOUT = 30;
+const GV_STREAM_BUDGET = 65;
+const GV_TMDB = 'https://api.themoviedb.org/3';
+const GV_IMAGE = 'https://image.tmdb.org/t/p/';
+final class GvError extends RuntimeException {}
+
+function gv_e(mixed $s): string { return htmlspecialchars((string)$s, ENT_QUOTES|ENT_SUBSTITUTE, 'UTF-8'); }
+// HTTP routes are not filesystem paths. Windows dirname() can produce
+// backslashes which browsers interpret as a network-path (//admin/) URL.
+function gv_route_base(string $path,bool $admin): ?string {
+    $path=str_replace('\\','/',$path);
+    $path=explode('?',$path,2)[0];
+    if(defined('GV_STREAM_ENTRY'))$path=preg_replace('~(/stream\.php)/.*$~i','$1',$path)??$path;
+    if(!str_starts_with($path,'/'))return null;
+    $segments=[];
+    foreach(explode('/',$path) as $segment){
+        if($segment==='')continue;
+        $decoded=rawurldecode($segment);
+        if($decoded==='.'||$decoded==='..'||str_contains($decoded,'/')||str_contains($decoded,'\\')||str_contains($decoded,'%')||preg_match('/[\x00-\x1f\x7f]/',$decoded))return null;
+        $segments[]=$decoded;
+    }
+    if($segments&&in_array(strtolower((string)end($segments)),['index.php','stream.php'],true))array_pop($segments);
+    if($admin){
+        if(!$segments||strcasecmp((string)end($segments),'admin')!==0)return null;
+        array_pop($segments);
+    }
+    return $segments?'/'.implode('/',array_map('rawurlencode',$segments)).'/':'/';
+}
+function gv_player_only(): bool {
+    return !defined('GV_ADMIN_ENTRY')&&($_GET['view']??'')==='watch'&&($_GET['player_only']??'')==='1';
+}
+function gv_base(): string {
+    $admin=defined('GV_ADMIN_ENTRY');
+    // Apache may expose the original pretty URL instead of index.php.
+    if(gv_player_only()){
+        $uri=explode('?',(string)($_SERVER['REQUEST_URI']??''),2)[0];
+        if(preg_match('~^(.*)/(?:movie/[0-9]+|tv/[0-9]+/(?:s[0-9]+/e[0-9]+|[0-9]+/[0-9]+))/?$~D',$uri,$match)){
+            $base=gv_route_base(rtrim($match[1],'/').'/index.php',false);
+            if($base!==null)return $base;
+        }
+    }
+    // SCRIPT_NAME preserves virtual hosts and installations in subdirectories.
+    $base=gv_route_base((string)($_SERVER['SCRIPT_NAME']??''),$admin);
+    if($base!==null)return $base;
+    return gv_route_base((string)($_SERVER['REQUEST_URI']??''),$admin)??'/';
+}
+function gv_url(array $q=[]): string {
+    $admin=($q['view']??'')==='admin';
+    if($admin)unset($q['view']);
+    return gv_base().($admin?'admin/':'index.php').($q?'?'.http_build_query($q,'','&',PHP_QUERY_RFC3986):'');
+}
+function gv_link(array $q=[]): string { return gv_e(gv_url($q)); }
+// Single canonical standalone player route for both direct and embedded playback.
+function gv_player_url(string $type,int $id,int $season=1,int $episode=1): string {
+    // Android templates and the public route use the conventional order:
+    // /tv/{tmdb_id}/{season}/{episode}/
+    return gv_base().($type==='tv'?'tv/'.$id.'/'.$season.'/'.$episode.'/':'movie/'.$id.'/');
+}
+function gv_player_link(string $type,int $id,int $season=1,int $episode=1): string {
+    return gv_e(gv_player_url($type,$id,$season,$episode));
+}
+
+function gv_scalar(mixed $v, ?int $max=300): string {
+    if (!is_string($v) || ($max!==null&&strlen($v)>$max) || !preg_match('//u',$v) || preg_match('/[\x00-\x1f\x7f]/',$v)) return '';
+    return trim($v);
+}
+function gv_text(mixed $v, int $max=300): string {
+    if (!is_scalar($v)) return '';
+    return trim(substr((string)$v,0,$max));
+}
+function gv_int(mixed $v,int $min,int $max,int $fallback): int {
+    $n=filter_var($v,FILTER_VALIDATE_INT,['options'=>['min_range'=>$min,'max_range'=>$max]]);
+    return $n===false?$fallback:$n;
+}
+function gv_https(): bool {
+    return (!empty($_SERVER['HTTPS'])&&strtolower((string)$_SERVER['HTTPS'])!=='off')||(string)($_SERVER['SERVER_PORT']??'')==='443';
+}
+function gv_local(): bool { return in_array((string)($_SERVER['REMOTE_ADDR']??''),['127.0.0.1','::1'],true); }
+function gv_secure_admin(): void { if(!gv_https()&&!gv_local())throw new GvError('Use HTTPS for administrator setup and sign-in.'); }
+function gv_redirect(array $q=[]): never { header('Location: '.gv_url($q),true,303);exit; }
+function gv_flash(string $s,bool $error=false): void { $_SESSION['gv_flash']=['text'=>$s,'error'=>$error]; }
+function gv_csrf(): string { return gv_e((string)$_SESSION['gv_csrf']); }
+function gv_check_csrf(): void {
+    if(!is_string($_POST['csrf']??null)||!hash_equals((string)$_SESSION['gv_csrf'],$_POST['csrf']))throw new GvError('Session expired. Reload the page and try again.');
+}
+function gv_path_absolute(string $path): bool {
+    if(PHP_OS_FAMILY==='Windows'){
+        $path=str_replace('\\','/',$path);
+        return preg_match('~^(?:[A-Za-z]:/|//[^/]+/[^/]+(?:/|$))~',$path)===1;
+    }
+    return str_starts_with($path,'/');
+}
+function gv_path_key(string $path): string {
+    if(PHP_OS_FAMILY==='Windows')$path=strtolower(str_replace('\\','/',$path));
+    return rtrim($path,'/');
+}
+function gv_path_join(string $dir,string $name): string {
+    return rtrim($dir,PHP_OS_FAMILY==='Windows'?"/\\":'/').DIRECTORY_SEPARATOR.$name;
+}
+function gv_storage(): array {
+    static $result=null;
+    if($result!==null)return $result;
+    $dir=__DIR__;
+    $lock=fopen(__FILE__,'rb');
+    if(!$lock||!flock($lock,LOCK_EX))throw new GvError('Cannot lock storage initialization.');
+    try {
+        $files=glob($dir.'/vod-*.sqlite');
+        $keys=glob($dir.'/secret-*.key');
+        if($files===false||$keys===false)throw new GvError('Cannot enumerate local storage.');
+        if(count($files)>1||count($keys)>1)throw new GvError('Multiple local storage files found. Restore one matching pair.');
+        if($files||$keys){
+            if(count($files)!==1||count($keys)!==1||!preg_match('/^vod-([a-f0-9]{64})\.sqlite$/D',basename($files[0]),$m)||basename($keys[0])!=='secret-'.$m[1].'.key'||is_link($files[0])||is_link($keys[0]))throw new GvError('Local database and key do not match. Restore the original pair.');
+            return $result=[$dir,$files[0],$keys[0]];
+        }
+        if(!is_writable($dir))throw new GvError('The VOD installation folder must be writable.');
+        $folder='gamechanger-vod-'.substr(hash('sha256',__FILE__),0,12);
+        $root=realpath((string)($_SERVER['DOCUMENT_ROOT']??''));
+        $webroot=$root;
+        if($root)for($cursor=$root;;){
+            if(in_array(strtolower(basename($cursor)),['htdocs','public_html','wwwroot'],true))$webroot=$cursor;
+            $up=dirname($cursor);if($up===$cursor)break;$cursor=$up;
+        }
+        $candidates=[$dir];
+        $override=getenv('GC_VOD_DATA_DIR');
+        if(is_string($override)&&trim($override)!==''&&gv_path_absolute(trim($override)))$candidates[]=trim($override);
+        if($root)foreach(array_unique([dirname($root),dirname($webroot)]) as $parent)foreach([$folder,'.'.$folder] as $name)$candidates[]=gv_path_join($parent,$name);
+        $previous=[];
+        foreach($candidates as $candidate){
+            $oldDb=gv_path_join($candidate,'vod.sqlite');$oldKey=gv_path_join($candidate,'secret.key');
+            if(!@file_exists($oldDb)&&!@file_exists($oldKey))continue;
+            if(is_link($oldDb)||is_link($oldKey)||!is_file($oldDb)||!is_file($oldKey)||!is_readable($oldDb)||!is_readable($oldKey))throw new GvError('Existing storage is incomplete or inaccessible. Restore both original files.');
+            $previous[realpath($oldDb)]=realpath($oldKey);
+        }
+        if(count($previous)>1)throw new GvError('Multiple legacy databases found. Resolve the conflict before migration.');
+        $suffix=bin2hex(random_bytes(32));
+        $dbPath=$dir.'/vod-'.$suffix.'.sqlite';$keyPath=$dir.'/secret-'.$suffix.'.key';
+        $oldUmask=umask(0077);
+        try{
+            if($previous){
+                $oldDb=array_key_first($previous);$oldKey=$previous[$oldDb];
+                $keyText=trim((string)file_get_contents($oldKey));
+                $decoded=base64_decode($keyText,true);
+                if($decoded===false||strlen($decoded)!==32)throw new GvError('Original secret key is invalid.');
+                $source=new PDO('sqlite:'.$oldDb,null,null,[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION]);
+                $source->exec('PRAGMA busy_timeout=5000');
+                $source->exec('VACUUM INTO '.$source->quote($dbPath));
+                $source=null;
+                if(file_put_contents($keyPath,$keyText."\n",LOCK_EX)===false)throw new GvError('Cannot migrate secret key.');
+            }else{
+                gv_private_file($keyPath,static fn()=>base64_encode(random_bytes(32)));
+                $new=new PDO('sqlite:'.$dbPath,null,null,[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION]);
+                $new->exec('PRAGMA user_version=0');$new=null;
+            }
+            @chmod($dbPath,0600);@chmod($keyPath,0600);
+        }catch(Throwable $e){@unlink($dbPath);@unlink($keyPath);throw $e;}finally{umask($oldUmask);}
+        return $result=[$dir,$dbPath,$keyPath];
+    }finally{flock($lock,LOCK_UN);fclose($lock);}
+}
+function gv_private_file(string $path,callable $generate): string {
+    $h=fopen($path,'c+b');if(!$h)throw new GvError('Unable to open private configuration.');
+    try{
+        if(!flock($h,LOCK_EX))throw new GvError('Unable to lock private configuration.');
+        rewind($h);$v=trim((string)stream_get_contents($h,4096));
+        if($v===''){
+            $v=$generate();
+            if(fwrite($h,$v."\n")!==strlen($v)+1||!fflush($h))throw new GvError('Unable to write private configuration.');
+        }
+        @chmod($path,0600);return $v;
+    }finally{flock($h,LOCK_UN);fclose($h);}
+}
+function gv_db(string $dbPath): PDO {
+    $db=new PDO('sqlite:'.$dbPath,null,null,[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_DEFAULT_FETCH_MODE=>PDO::FETCH_ASSOC]);
+    @chmod($dbPath,0600);
+    $db->exec('PRAGMA busy_timeout=5000');
+    $db->exec('PRAGMA foreign_keys=ON');
+    $db->exec('CREATE TABLE IF NOT EXISTS catalog_diagnostics (ref TEXT PRIMARY KEY, created INTEGER NOT NULL, addon_id INTEGER NOT NULL, catalog TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL, location TEXT NOT NULL)');
+    $db->exec('CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL)');
+    $db->exec('CREATE TABLE IF NOT EXISTS addons (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, manifest_enc TEXT NOT NULL,
+        types TEXT NOT NULL, hosts TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+        sort_order INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)');
+    $db->exec('CREATE TABLE IF NOT EXISTS vod_export_index (identity TEXT PRIMARY KEY, target TEXT NOT NULL, title TEXT NOT NULL, category TEXT NOT NULL, poster TEXT NOT NULL, addon_id INTEGER NOT NULL, updated INTEGER NOT NULL)');
+    $db->exec('CREATE TABLE IF NOT EXISTS cache (k TEXT PRIMARY KEY, body TEXT NOT NULL, expires INTEGER NOT NULL)');
+    $db->exec('CREATE TABLE IF NOT EXISTS limits (k TEXT PRIMARY KEY, n INTEGER NOT NULL, expires INTEGER NOT NULL)');
+    $db->exec('CREATE TABLE IF NOT EXISTS addon_catalog_info (addon_id INTEGER PRIMARY KEY REFERENCES addons(id) ON DELETE CASCADE, body TEXT NOT NULL, updated_at INTEGER NOT NULL)');
+    if(!in_array('menu_name',array_column($db->query('PRAGMA table_info(addons)')->fetchAll(),'name'),true)){
+        try{$db->exec("ALTER TABLE addons ADD COLUMN menu_name TEXT NOT NULL DEFAULT ''");}catch(PDOException $e){if(!in_array('menu_name',array_column($db->query('PRAGMA table_info(addons)')->fetchAll(),'name'),true))throw $e;}
+    }
+    return $db;
+}
+function gv_catalog_diagnostic(PDO $db, Throwable $e, int $addonId, string $catalog): string {
+    $ref=bin2hex(random_bytes(6));
+    $kind=get_class($e);
+    $message=$e->getMessage();
+    // Only retain known safe diagnostics; never persist raw provider responses or URLs.
+    $detail='Unexpected exception; inspect the indicated source line.';
+    if(preg_match('/^Provider (?:returned HTTP [0-9]{3}|connection failed \(cURL [0-9]+\)|timed out after [0-9.]+s while [a-z ]+ \(cURL 28; request limit [0-9]+s\)|did not return valid JSON|response exceeded the size limit)\./',$message,$m))$detail=$m[0];
+    elseif($e instanceof PDOException){$detail='SQLSTATE '.preg_replace('/[^A-Za-z0-9]/','',(string)$e->getCode());if(preg_match('/database is locked|no such table|no such column|disk I\/O error|readonly database|database or disk is full/i',$message,$m))$detail.=': '.$m[0];}
+    elseif(preg_match('/^(?:Call to undefined function|Call to undefined method|Undefined constant) [A-Za-z0-9_\\\\:]+(?:\(\))?/',$message,$m))$detail=$m[0];
+    elseif($e instanceof TypeError && preg_match('/^[A-Za-z0-9_:\\\\]+\(\): Argument #[0-9]+ \(\$[A-Za-z0-9_]+\) must be of type [A-Za-z0-9_|?]+, [A-Za-z0-9_]+ given/',$message,$m))$detail=$m[0];
+    elseif(in_array($message,['Unexpected provider response.','Add-on unavailable.','This catalog is not available or its add-on is disabled.','Too many requests. Please try again shortly.'],true))$detail=$message;
+    try{$db->prepare('INSERT INTO catalog_diagnostics VALUES(?,?,?,?,?,?,?)')->execute([$ref,time(),$addonId,substr(hash('sha256',$catalog),0,12),$kind,$detail,basename($e->getFile()).':'.$e->getLine()]);$db->exec('DELETE FROM catalog_diagnostics WHERE ref NOT IN (SELECT ref FROM catalog_diagnostics ORDER BY created DESC,rowid DESC LIMIT 100)');}catch(Throwable $ignored){error_log('[GameChanger catalog] SQLite diagnostic write failed');}
+    error_log('[GameChanger catalog '.$ref.'] '.$kind.' '.$detail);
+    return $ref;
+}
+function gv_get(PDO $db,string $k,string $default=''): string {
+    $s=$db->prepare('SELECT v FROM settings WHERE k=?');$s->execute([$k]);$v=$s->fetchColumn();return $v===false?$default:(string)$v;
+}
+function gv_set(PDO $db,string $k,string $v): void {
+    $db->prepare('INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v')->execute([$k,$v]);
+}
+function gv_seal(string $s,string $key): string {
+    $iv=random_bytes(12);$tag='';
+    $cipher=openssl_encrypt($s,'aes-256-gcm',$key,OPENSSL_RAW_DATA,$iv,$tag,'gc-vod-v1',16);
+    if($cipher===false)throw new GvError('Credential encryption failed.');
+    return base64_encode($iv.$tag.$cipher);
+}
+function gv_open(string $s,string $key): string {
+    if($s==='')return '';
+    $raw=base64_decode($s,true);
+    if($raw===false||strlen($raw)<28)throw new GvError('Stored credential could not be read.');
+    $plain=openssl_decrypt(substr($raw,28),'aes-256-gcm',$key,OPENSSL_RAW_DATA,substr($raw,0,12),substr($raw,12,16),'gc-vod-v1');
+    if($plain===false)throw new GvError('Stored credential could not be decrypted.');
+    return $plain;
+}
+function gv_admin(PDO $db): bool {
+    $hash=gv_get($db,'admin_hash');
+    $valid=$hash!==''&&isset($_SESSION['gv_auth'],$_SESSION['gv_seen'])
+        &&is_string($_SESSION['gv_auth'])&&hash_equals(hash('sha256',$hash),$_SESSION['gv_auth'])
+        &&time()-(int)$_SESSION['gv_seen']<7200;
+    if($valid)$_SESSION['gv_seen']=time();else unset($_SESSION['gv_auth'],$_SESSION['gv_seen']);
+    return $valid;
+}
+function gv_signin(string $hash): void {
+    session_regenerate_id(true);$_SESSION['gv_auth']=hash('sha256',$hash);$_SESSION['gv_seen']=time();$_SESSION['gv_csrf']=bin2hex(random_bytes(32));
+}
+function gv_rate(PDO $db,string $scope,int $cap,int $period): void {
+    $bucket=intdiv(time(),$period);$k=hash('sha256',$scope.'|'.$bucket.'|'.(string)($_SERVER['REMOTE_ADDR']??'unknown'));
+    $db->prepare('INSERT INTO limits(k,n,expires) VALUES(?,1,?) ON CONFLICT(k) DO UPDATE SET n=n+1')->execute([$k,($bucket+1)*$period]);
+    $s=$db->prepare('SELECT n FROM limits WHERE k=?');$s->execute([$k]);
+    if((int)$s->fetchColumn()>$cap)throw new GvError('Too many requests. Please try again shortly.');
+    if(random_int(1,100)===1){$db->prepare('DELETE FROM limits WHERE expires<?')->execute([time()]);$db->prepare('DELETE FROM cache WHERE expires<?')->execute([time()]);}
+}
+function gv_password(mixed $v): string {
+    if(!is_string($v)||strlen($v)<12||strlen($v)>72||str_contains($v,"\0"))throw new GvError('Choose an administrator password of 12–72 bytes.');
+    return $v;
+}
+function gv_setup_token(): ?string {
+    $env=getenv('GC_VOD_SETUP_TOKEN');
+    if(is_string($env)&&$env!==''){
+        if(strlen($env)<24)throw new GvError('GC_VOD_SETUP_TOKEN must be at least 24 characters.');
+        return $env;
+    }
+    return null; // Direct first-run setup unless the operator explicitly configures a token.
+}
+
+// Network safety: exact HTTPS hostname, public IPv4 only, no proxy or redirect,
+// DNS pinning, TLS verification, time and response-size limits.
+function gv_host(string $host): bool {
+    return strlen($host)<=253&&preg_match('/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/D',$host)===1;
+}
+function gv_url_parts(string $url,?int $maxLength=8192): array {
+    if(($maxLength!==null&&strlen($url)>$maxLength)||preg_match('/[\x00-\x20\x7f\\\\]/',$url))throw new GvError('Enter a valid HTTPS URL.');
+    $p=parse_url($url);$host=strtolower((string)($p['host']??''));
+    if(!$p||strtolower((string)($p['scheme']??''))!=='https'||!gv_host($host)||isset($p['user'])||isset($p['pass'])||isset($p['fragment'])||(int)($p['port']??443)!==443)throw new GvError('Use an HTTPS hostname on port 443 without embedded credentials or a fragment.');
+    return [$p,$host];
+}
+function gv_public_ips(string $host): array {
+    static $memo=[];if(isset($memo[$host]))return $memo[$host];
+    $ips=gethostbynamel($host)?:[];
+    if(!$ips)throw new GvError('The configured host could not be resolved.');
+    $flags=defined('FILTER_FLAG_GLOBAL_RANGE')?FILTER_FLAG_GLOBAL_RANGE:(FILTER_FLAG_NO_PRIV_RANGE|FILTER_FLAG_NO_RES_RANGE);
+    foreach($ips as $ip)if(!filter_var($ip,FILTER_VALIDATE_IP,FILTER_FLAG_IPV4|$flags)||preg_match('/^(?:0\.|100\.(?:6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.|198\.(?:18|19)\.|22[4-9]\.|23[0-9]\.|24[0-9]\.|25[0-5]\.)/',$ip))throw new GvError('Local, private and reserved network destinations are not allowed.');
+    return $memo[$host]=array_values(array_unique($ips));
+}
+function gv_public_ip(string $host): string {
+    return gv_public_ips($host)[0];
+}
+// Share the same HTTPS restrictions and bounded response handling for both
+// ordinary requests and concurrent searches across configured add-ons.
+function gv_http_open(string $url,array $headers,int $timeout,?int $maxUrlLength,mixed $cookieSession=null): array {
+    [, $host]=gv_url_parts($url,$maxUrlLength);$ip=gv_public_ip($host);
+    $ch=curl_init($url);if(!$ch)throw new GvError('Unable to initialize the HTTP connection.');
+    $state=(object)['body'=>'','tooLarge'=>false];$limit=4*1024*1024;
+    try{
+        $ok=curl_setopt_array($ch,[CURLOPT_PROXY=>'',CURLOPT_PROTOCOLS=>CURLPROTO_HTTPS,
+            CURLOPT_FOLLOWLOCATION=>false,CURLOPT_SSL_VERIFYHOST=>2,CURLOPT_SSL_VERIFYPEER=>true,
+            CURLOPT_IPRESOLVE=>CURL_IPRESOLVE_V4,CURLOPT_RESOLVE=>[$host.':443:'.$ip],
+            CURLOPT_CONNECTTIMEOUT=>min(10,$timeout),CURLOPT_TIMEOUT=>$timeout,CURLOPT_NOSIGNAL=>true,
+            CURLOPT_HTTPHEADER=>array_merge(['Accept: application/json'],$headers),CURLOPT_USERAGENT=>'GameChanger-VOD-Studio/'.GV_VERSION,
+            CURLOPT_ENCODING=>'',CURLOPT_RETURNTRANSFER=>false,
+            CURLOPT_WRITEFUNCTION=>static function($ch,$chunk)use($state,$limit){
+                if(strlen($state->body)+strlen($chunk)>$limit){$state->tooLarge=true;return 0;}
+                $state->body.=$chunk;return strlen($chunk);
+            }]);
+        if(!$ok)throw new GvError('Unable to configure the HTTPS request.');
+        // Match ordinary native HTTP session behavior for a configured add-on.
+        // The cookie jar is memory-only and isolated to this provider lookup.
+        if($cookieSession!==null&&!curl_setopt_array($ch,[CURLOPT_COOKIEFILE=>'',CURLOPT_SHARE=>$cookieSession]))
+            throw new GvError('Unable to initialize the add-on HTTP session.');
+        return [$ch,$state];
+    }catch(Throwable $e){curl_close($ch);throw $e;}
+}
+// Never print provider URLs, tokens or arbitrary response objects. Extract only
+// short human-readable error fields for the authenticated watch diagnostics.
+function gv_provider_error_text(string $message,string $requestUrl): string {
+    if($message===''||strlen($message)>8192)return '';
+    $message=html_entity_decode(strip_tags($message),ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8');
+    $path=(string)(parse_url($requestUrl,PHP_URL_PATH)??'');
+    $prefix=preg_replace('~/(?:stream/[^/]+/[^/]+\.json|manifest\.json)$~D','',$path)??'';
+    $secrets=[$requestUrl,rawurldecode($requestUrl),$prefix,rawurldecode($prefix)];
+    foreach(explode('/',trim($prefix,'/')) as $part){
+        if(strlen($part)>=4){$secrets[]=$part;$secrets[]=rawurldecode($part);$secrets[]=rawurlencode(rawurldecode($part));}
+    }
+    $secrets=array_values(array_unique(array_filter($secrets,static fn($v)=>is_string($v)&&strlen($v)>=4)));
+    usort($secrets,static fn($a,$b)=>strlen($b)<=>strlen($a));
+    $message=str_replace($secrets,'[redacted]',$message);
+    $patterns=[
+        '~(?:https?|stremio)://[^\s<>"\']+~i',
+        '~\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b~i',
+        '~\bBearer\s+[^\s,;]+~i',
+        '~\b(?:authorization|cookie|password|passwd|secret|token|api[_ -]?key|access[_ -]?key|credentials?|session(?:[_ -]?id)?|config(?:uration)?)\s*["\']?\s*[:=]\s*(?:"[^"]*"|\'[^\']*\'|[^\s,;]+)~i',
+        '~(?<![A-Za-z0-9])[A-Za-z0-9_+/=.%\~-]{30,}(?![A-Za-z0-9])~',
+        '~[\x00-\x1f\x7f]+~'
+    ];
+    $message=preg_replace($patterns,['[URL redacted]','[email redacted]','[authorization redacted]','[credential redacted]','[value redacted]',' '],$message)??'';
+    $message=preg_replace('/\s+/u',' ',trim($message))??'';
+    return gv_text($message,320);
+}
+function gv_provider_error_summary(string $body,string $contentType,string $requestUrl): string {
+    $size=strlen($body);
+    $mime=strtolower(trim(explode(';',$contentType,2)[0]));
+    if(!preg_match('~^[a-z0-9.+-]+/[a-z0-9.+-]+$~D',$mime))$mime='unknown content type';
+    $format=$mime.'; '.$size.' bytes';
+    if($size===0)return $format.'; empty response.';
+    $messages=[];$decoded=json_decode($body,true,16);
+    if(json_last_error()===JSON_ERROR_NONE){
+        if(is_string($decoded))$messages[]=$decoded;
+        elseif(is_array($decoded)){
+            if(isset($decoded['streams'])&&is_array($decoded['streams']))$messages[]='JSON streams array contains '.count($decoded['streams']).' entries.';
+            $nodes=[$decoded];
+            foreach(['error','errors','details','data'] as $key)if(is_array($decoded[$key]??null)){
+                $nodes[]=$decoded[$key];
+                foreach(array_slice($decoded[$key],0,5) as $value)if(is_array($value))$nodes[]=$value;
+            }
+            foreach($nodes as $node){
+                foreach(['message','error','error_description','detail','description','reason','title','code','error_code'] as $key){
+                    if(isset($node[$key])&&is_scalar($node[$key]))$messages[]=(string)$node[$key];
+                }
+            }
+        }
+    }elseif($size<=2048&&($mime==='text/plain'||$mime==='unknown content type')&&!str_contains($body,'<')){
+        $messages[]=$body;
+    }elseif($mime==='text/html'&&preg_match('~<title[^>]*>(.*?)</title>~is',$body,$match)){
+        $messages[]=$match[1];
+    }
+    $safe=[];
+    foreach($messages as $message){
+        $message=gv_provider_error_text($message,$requestUrl);
+        if($message!=='')$safe[$message]=true;
+        if(count($safe)>=3)break;
+    }
+    return $format.($safe?'; provider message: '.implode(' | ',array_keys($safe)):'; no readable error message.');
+}
+function gv_http_result($ch,object $state,int $errno,int $timeout,bool $diagnose=false): array {
+    $code=(int)curl_getinfo($ch,CURLINFO_RESPONSE_CODE);
+    if($state->tooLarge)throw new GvError('Provider response exceeded the size limit.');
+    if($errno!==0){
+        if($errno===28){
+            $elapsed=number_format((float)curl_getinfo($ch,CURLINFO_TOTAL_TIME),1,'.','');
+            $connected=(float)curl_getinfo($ch,CURLINFO_CONNECT_TIME)>0;
+            $tlsReady=defined('CURLINFO_APPCONNECT_TIME')?(float)curl_getinfo($ch,CURLINFO_APPCONNECT_TIME)>0:$connected;
+            $started=(float)curl_getinfo($ch,CURLINFO_STARTTRANSFER_TIME)>0;
+            $phase=$started?'reading the provider response':($tlsReady?'waiting for the provider response':($connected?'establishing TLS':'connecting to the provider'));
+            throw new GvError('Provider timed out after '.$elapsed.'s while '.$phase.' (cURL 28; request limit '.$timeout.'s).');
+        }
+        throw new GvError('Provider connection failed (cURL '.$errno.').');
+    }
+    if($code<200||$code>=300){
+        $message='Provider returned HTTP '.$code.'.';
+        if($diagnose){
+            $details=gv_provider_error_summary($state->body,(string)curl_getinfo($ch,CURLINFO_CONTENT_TYPE),(string)curl_getinfo($ch,CURLINFO_EFFECTIVE_URL));
+            $message.=' '.$details;
+        }else $message.=' Check its authorization and configuration.';
+        throw new GvError($message);
+    }
+    $body=$state->body;
+    if(str_starts_with($body,"\xEF\xBB\xBF"))$body=substr($body,3);
+    try{$data=json_decode($body,true,48,JSON_THROW_ON_ERROR);}catch(JsonException $e){
+        $message='Provider did not return valid JSON.';
+        if($diagnose){
+            $mime=(string)curl_getinfo($ch,CURLINFO_CONTENT_TYPE);
+            $kind=trim($body)===''?'empty':(preg_match('~^\s*<(?:!doctype|html|head|body)~i',$body)?'HTML':(str_starts_with($body,"\x1f\x8b")?'gzip bytes':'non-JSON'));
+            $message.=' HTTP '.$code.'; '.$kind.' response; JSON error: '.$e->getMessage().'. '.gv_provider_error_summary($body,$mime,(string)curl_getinfo($ch,CURLINFO_EFFECTIVE_URL));
+        }
+        throw new GvError($message);
+    }
+    if(!is_array($data))throw new GvError('Unexpected provider response.');
+    return $data;
+}
+function gv_http_json(string $url,array $headers=[],int $timeout=8,?int $maxUrlLength=8192): array {
+    [$ch,$state]=gv_http_open($url,$headers,$timeout,$maxUrlLength);
+    try{
+        $result=curl_exec($ch);
+        $errno=$result===false?((int)curl_errno($ch)?:1):0;
+        return gv_http_result($ch,$state,$errno,$timeout);
+    }finally{curl_close($ch);}
+}
+// Each enabled, type-compatible manifest receives its own concurrent stream
+// request. A timeout or HTTP error from one provider never blocks the others.
+function gv_stream_batch(array $requests,int $timeout=GV_STREAM_TIMEOUT,bool $diagnose=false,array $sessions=[],?SplQueue $jobs=null): Generator {
+    if(!$requests&&!$jobs)return;
+    $mh=curl_multi_init();$active=[];$running=0;
+    try{
+        $queue=$jobs??new SplQueue();
+        foreach($requests as $index=>$url)$queue->enqueue([$index,$url,$timeout]);
+        $deadline=microtime(true)+GV_STREAM_BUDGET;
+        while((!$queue->isEmpty()||$active)&&microtime(true)<$deadline){
+            while(!$queue->isEmpty()&&(!$jobs||count($active)<GV_ADDON_BATCH_SIZE)){
+                [$index,$url,$limit]=$queue->dequeue();
+                try{
+                    [$ch,$state]=gv_http_open($url,[],$limit,null,$sessions[$index]??null);
+                    if(curl_multi_add_handle($mh,$ch)!==CURLM_OK){curl_close($ch);throw new GvError('Unable to queue provider request.');}
+                    $active[spl_object_id($ch)]=[$index,$ch,$state,$limit];
+                    // Give later providers their own request window.
+                    if($jobs)$deadline=microtime(true)+GV_STREAM_BUDGET;
+                }catch(Throwable $e){yield [$index,null,$e instanceof GvError?$e->getMessage():'Unable to initialize provider request.'];}
+            }
+            if(!$active)break;
+            do{$status=curl_multi_exec($mh,$running);}while($status===CURLM_CALL_MULTI_PERFORM);
+            if($status!==CURLM_OK)break;
+            while($message=curl_multi_info_read($mh)){
+                if(($message['msg']??null)!==CURLMSG_DONE)continue;
+                $ch=$message['handle'];$key=spl_object_id($ch);
+                if(!isset($active[$key]))continue;
+                [$index,,$state,$limit]=$active[$key];$data=null;$error=null;
+                try{$data=gv_http_result($ch,$state,(int)$message['result'],$limit,$diagnose);}
+                catch(Throwable $e){$error=$e instanceof GvError?$e->getMessage():'Provider response unavailable.';}
+                $cookieCount=0;
+                if(isset($sessions[$index])&&defined('CURLINFO_COOKIELIST')){
+                    $cookies=curl_getinfo($ch,CURLINFO_COOKIELIST);
+                    if(is_array($cookies))$cookieCount=count($cookies);
+                    unset($cookies);
+                }
+                curl_multi_remove_handle($mh,$ch);curl_close($ch);unset($active[$key]);
+                yield [$index,$data,$error,$cookieCount];
+                unset($data,$state);
+            }
+            if(!$queue->isEmpty()&&count($active)<GV_ADDON_BATCH_SIZE)continue;
+            if(!$active||!$running)break;
+            if(curl_multi_select($mh,0.5)===-1)usleep(10000);
+        }
+        foreach($active as [$index,$ch,$state])yield [$index,null,'Provider search did not complete within the request time limit.'];
+    }finally{
+        foreach($active as [$index,$ch,$state]){curl_multi_remove_handle($mh,$ch);curl_close($ch);}
+        curl_multi_close($mh);
+    }
+}
+function gv_tmdb_auth(string $credential,array &$query): array {
+    if(preg_match('/^[a-f0-9]{32}$/iD',$credential)){$query['api_key']=$credential;return [];}
+    if(!preg_match('#^[A-Za-z0-9._+/=~\-]{20,2048}$#D',$credential))throw new GvError('Enter a valid TMDB API key or Read Access Token.');
+    return ['Authorization: Bearer '.$credential];
+}
+function gv_tmdb(PDO $db,string $key,string $path,array $params=[],int $ttl=1200): array {
+    $credential=gv_open(gv_get($db,'tmdb_key'),$key);
+    if($credential==='')throw new GvError('Configure your TMDB API credential in Admin first.');
+    $params=['language'=>gv_get($db,'language','en-US')]+$params;
+    $paramsKey=$params;$cache=hash('sha256',$path.'?'.http_build_query($paramsKey).'|'.hash('sha256',$credential));
+    $s=$db->prepare('SELECT body FROM cache WHERE k=? AND expires>?');$s->execute([$cache,time()]);$body=$s->fetchColumn();
+    if($body!==false){$v=json_decode((string)$body,true);if(is_array($v)){gv_index_tmdb_safe($db,$path,$v);return $v;}}
+    $headers=gv_tmdb_auth($credential,$params);
+    $data=gv_http_json(GV_TMDB.$path.'?'.http_build_query($params,'','&',PHP_QUERY_RFC3986),$headers,8);
+    $json=json_encode($data,JSON_THROW_ON_ERROR|JSON_INVALID_UTF8_SUBSTITUTE);
+    $db->prepare('INSERT INTO cache(k,body,expires) VALUES(?,?,?) ON CONFLICT(k) DO UPDATE SET body=excluded.body,expires=excluded.expires')->execute([$cache,$json,time()+$ttl]);
+    gv_index_tmdb_safe($db,$path,$data);
+    return $data;
+}
+function gv_image(mixed $path,string $size='w500'): string {
+    return is_string($path)&&preg_match('~^/[A-Za-z0-9_-]+\.(?:jpg|jpeg|png|webp)$~iD',$path)?GV_IMAGE.$size.$path:'';
+}
+function gv_title(array $item): string { return gv_text($item['title']??$item['name']??'Untitled',220); }
+function gv_year(array $item): string { return substr(gv_text($item['release_date']??$item['first_air_date']??'',20),0,4); }
+function gv_imdb(PDO $db,string $key,string $type,int $id,array $details): string {
+    $raw=(string)($details['imdb_id']??$details['external_ids']['imdb_id']??'');
+    if(!preg_match('/^tt[0-9]{5,15}$/D',$raw)){
+        $ext=gv_tmdb($db,$key,'/'.$type.'/'.$id.'/external_ids',[],86400);
+        $raw=(string)($ext['imdb_id']??'');
+    }
+    return preg_match('/^tt[0-9]{5,15}$/D',$raw)?$raw:'';
+}
+function gv_manifest_url(string $url): string {
+    [$p]=gv_url_parts($url,null);
+    if(isset($p['query'])||!str_ends_with((string)($p['path']??''),'/manifest.json'))throw new GvError('Use the full configured add-on HTTPS URL ending in /manifest.json, without a query string.');
+    return $url;
+}
+function gv_manifest_types(array $m): array {
+    $types=is_array($m['types']??null)?$m['types']:[];
+    foreach(is_array($m['resources']??null)?$m['resources']:[] as $resource){
+        if(is_array($resource)&&($resource['name']??'')==='stream'&&is_array($resource['types']??null))$types=array_merge($types,$resource['types']);
+    }
+    $out=[];
+    foreach($types as $t)if(is_string($t)){
+        if($t==='movie')$out['movie']=true;
+        elseif($t==='series'||$t==='tv')$out['series']=true;
+    }
+    // Incomplete declarations, custom ID prefixes and omitted type lists must
+    // not prevent an authorized add-on from being saved or queried.
+    return $out?array_keys($out):['movie','series'];
+}
+function gv_addons(PDO $db): array { return $db->query('SELECT * FROM addons ORDER BY sort_order,id')->fetchAll(); }
+// Catalog descriptors are stored separately from credentials, so existing
+// installations can discover catalogs without replacing the add-on records.
+// Record stream-prefix information separately from the optional catalog resources.
+function gv_manifest_stream_ids(array $manifest): array {
+    $out=['movie'=>[],'series'=>[]];$declared=['movie'=>false,'series'=>false];
+    $global=is_array($manifest['idPrefixes']??null)?$manifest['idPrefixes']:[];
+    $global=array_values(array_unique(array_filter($global,static fn($p)=>is_string($p)&&$p!==''&&strlen($p)<=128)));
+    foreach(is_array($manifest['resources']??null)?$manifest['resources']:[] as $entry){
+        if($entry!=='stream'&&(!is_array($entry)||($entry['name']??'')!=='stream'))continue;
+        $types=is_array($entry)&&is_array($entry['types']??null)?$entry['types']:($manifest['types']??[]);
+        if(!is_array($types))$types=[];
+        $prefixes=is_array($entry)&&array_key_exists('idPrefixes',$entry)&&is_array($entry['idPrefixes'])?$entry['idPrefixes']:$global;
+        $prefixes=array_values(array_unique(array_filter($prefixes,static fn($p)=>is_string($p)&&$p!==''&&strlen($p)<=128)));
+        foreach(['movie','series'] as $type){
+            if($types&&!in_array($type,$types,true)&&!($type==='series'&&in_array('tv',$types,true)))continue;
+            $declared[$type]=true;
+            // The protocol treats an omitted/empty idPrefixes list as
+            // unrestricted, not as an implicit IMDb-only declaration.
+            $out[$type]=array_values(array_unique(array_merge($out[$type],$prefixes?:['*'])));
+        }
+    }
+    // Declarations are advisory when incomplete. A wildcard lets the resolver
+    // try the available canonical IDs and remember which one actually works.
+    foreach(['movie','series'] as $type)if(!$declared[$type]){
+        $out[$type]=$global?:['*'];
+    }
+    return $out;
+}
+function gv_deeplink_ids(array $prefixes,string $imdb,int $tmdb): array {
+    $ids=[];$tmdbId='tmdb:'.$tmdb;
+    foreach($prefixes as $prefix){
+        if(!is_string($prefix)||$prefix==='')continue;
+        if($prefix==='*'){
+            if($imdb!=='')$ids['imdb']=$imdb;
+            if($tmdb>0)$ids['tmdb']=$tmdbId;
+            continue;
+        }
+        if($imdb!==''&&str_starts_with($imdb,$prefix))$ids['imdb']=$imdb;
+        if($tmdb>0&&str_starts_with($tmdbId,$prefix))$ids['tmdb']=$tmdbId;
+    }
+    // IMDb first, followed by an explicitly supported TMDB identity.
+    return array_intersect_key(['imdb'=>$imdb,'tmdb'=>$tmdbId],$ids);
+}
+function gv_manifest_catalog_info(array $manifest): array {
+    $catalogs=[];$seen=[];
+    foreach(is_array($manifest['catalogs']??null)?$manifest['catalogs']:[] as $item){
+        if(!is_array($item)||!is_string($item['type']??null)||!preg_match('/^[A-Za-z0-9_-]{1,64}$/D',$item['type']))continue;
+        $id=gv_scalar($item['id']??'',512);if($id===''||$id==='.'||$id==='..')continue;
+        $key=substr(hash('sha256',$item['type']."\0".$id),0,32);if(isset($seen[$key]))continue;$seen[$key]=true;
+        $extras=[];
+        foreach(is_array($item['extra']??null)?$item['extra']:[] as $extra){
+            if(!is_array($extra))continue;
+            $name=gv_scalar($extra['name']??'',48);if(!preg_match('/^[A-Za-z][A-Za-z0-9_-]{0,47}$/D',$name))continue;
+            $opts=[];
+            foreach(is_array($extra['options']??null)?$extra['options']:[] as $opt){
+                $value=gv_scalar($opt,250);if($value!=='')$opts[$value]=true;if(count($opts)>=250)break;
+            }
+            $extras[$name]=['name'=>$name,'required'=>!empty($extra['isRequired']),'options'=>array_map('strval',array_keys($opts))];
+        }
+        foreach(is_array($item['extraSupported']??null)?$item['extraSupported']:[] as $name){
+            if(is_string($name)&&preg_match('/^[A-Za-z][A-Za-z0-9_-]{0,47}$/D',$name)&&!isset($extras[$name]))$extras[$name]=['name'=>$name,'required'=>false,'options'=>[]];
+        }
+        foreach(is_array($item['extraRequired']??null)?$item['extraRequired']:[] as $name){
+            if(is_string($name)&&preg_match('/^[A-Za-z][A-Za-z0-9_-]{0,47}$/D',$name)){
+                if(!isset($extras[$name]))$extras[$name]=['name'=>$name,'required'=>true,'options'=>[]];
+                else $extras[$name]['required']=true;
+            }
+        }
+        $catalogs[]=['key'=>$key,'id'=>$id,'type'=>$item['type'],'name'=>gv_text($item['name']??$id,180)?:$id,'extras'=>array_values($extras)];
+        if(count($catalogs)>=1000)break;
+    }
+    return ['catalogs'=>$catalogs,'streamIds'=>gv_manifest_stream_ids($manifest),'configurable'=>!empty($manifest['behaviorHints']['configurable']),'configurationRequired'=>!empty($manifest['behaviorHints']['configurationRequired']),'error'=>''];
+}
+function gv_store_catalog_info(PDO $db,int $id,array $info): void {
+    $db->prepare('INSERT INTO addon_catalog_info(addon_id,body,updated_at) VALUES(?,?,?) ON CONFLICT(addon_id) DO UPDATE SET body=excluded.body,updated_at=excluded.updated_at')->execute([$id,json_encode($info,JSON_THROW_ON_ERROR|JSON_INVALID_UTF8_SUBSTITUTE),time()]);
+}
+function gv_catalog_groups(PDO $db,string $key,bool $refresh=false): array {
+    $rows=$db->query('SELECT a.id,a.name,a.menu_name,a.manifest_enc,a.sort_order,m.body AS catalog_body,m.updated_at AS catalog_updated FROM addons a LEFT JOIN addon_catalog_info m ON m.addon_id=a.id WHERE a.enabled=1 ORDER BY a.sort_order,a.id')->fetchAll();
+    $groups=[];$requests=[];
+    foreach($rows as $row){
+        $id=(int)$row['id'];
+        $info=is_string($row['catalog_body'])?json_decode($row['catalog_body'],true):null;
+        if(!is_array($info))$info=['catalogs'=>[],'configurationRequired'=>false,'error'=>''];
+        $groups[$id]=['addon'=>$row,'info'=>$info];
+        $ttl=!empty($info['error'])?300:21600;
+        if(!$refresh||((int)$row['catalog_updated']>time()-$ttl))continue;
+        try{$requests[$id]=gv_manifest_url(gv_open($row['manifest_enc'],$key));}
+        catch(Throwable $e){$info['error']=$e instanceof GvError?$e->getMessage():'Manifest unavailable.';$groups[$id]['info']=$info;gv_store_catalog_info($db,$id,$info);}
+    }
+    foreach(gv_stream_batch($requests) as [$id,$manifest,$error]){
+        if($error!==null){$info=$groups[$id]['info'];$info['error']=$error;}
+        else $info=gv_manifest_catalog_info($manifest);
+        $groups[$id]['info']=$info;gv_store_catalog_info($db,(int)$id,$info);
+    }
+    return $groups;
+}
+function gv_catalog_selected(array $groups,int $addonId,string $catalogKey): ?array {
+    if(!isset($groups[$addonId]))return null;
+    foreach($groups[$addonId]['info']['catalogs']??[] as $catalog)
+        if(is_array($catalog)&&($catalog['key']??'')===$catalogKey)return [$groups[$addonId]['addon'],$catalog];
+    return null;
+}
+function gv_catalog_extras(array $descriptor,array $input,int $skip): array {
+    $values=[];$missing=false;$canSkip=false;
+    foreach($descriptor['extras']??[] as $extra){
+        $name=$extra['name'];
+        if($name==='skip'){$canSkip=true;if($skip>0||$extra['required'])$values['skip']=(string)$skip;continue;}
+        $value=gv_scalar($input[$name]??'',250);
+        if($value!==''&&$extra['options']&&!in_array($value,$extra['options'],true))$value='';
+        if($value!=='')$values[$name]=$value;
+        elseif($extra['required'])$missing=true;
+    }
+    return [$values,$missing,$canSkip];
+}
+function gv_catalog_meta_ids(array $meta,string $type): array {
+    $tmdb=0;$imdb='';
+    foreach([$meta['tmdb_id']??null,$meta['tmdbId']??null] as $v){
+        if(is_scalar($v)&&preg_match('/^[1-9][0-9]{0,9}$/D',(string)$v)&&(float)$v<=2147483647){$tmdb=(int)$v;break;}
+    }
+    foreach([$meta['imdb_id']??null,$meta['imdbId']??null,$meta['imdb']??null,$meta['id']??null] as $v){
+        if(is_string($v)&&preg_match('/^tt[0-9]{5,15}$/D',$v)){$imdb=$v;break;}
+    }
+    $id=is_string($meta['id']??null)?$meta['id']:'';
+    if(!$tmdb&&preg_match('/^tmdb:(?:(movie|series|tv):)?([1-9][0-9]{0,9})$/D',$id,$m)){
+        $declared=$m[1]??'';
+        if(($declared===''||($type==='tv'&&in_array($declared,['series','tv'],true))||($type==='movie'&&$declared==='movie'))&&(float)$m[2]<=2147483647)$tmdb=(int)$m[2];
+    }
+    return [$tmdb,$imdb];
+}
+function gv_catalog_poster(mixed $url): string {
+    if(!is_string($url)||$url==='')return '';
+    if(str_starts_with($url,'/'))return gv_image($url);
+    try{[, $host]=gv_url_parts($url);gv_public_ip($host);return $url;}catch(Throwable $e){return '';}
+}
+function gv_catalog_items(PDO $db,string $key,array $addon,array $descriptor,array $extra): array {
+    $manifest=gv_manifest_url(gv_open($addon['manifest_enc'],$key));
+    $base=substr($manifest,0,-strlen('/manifest.json'));
+    $suffix=$extra?'/'.http_build_query($extra,'','&',PHP_QUERY_RFC3986):'';
+    $url=$base.'/catalog/'.rawurlencode($descriptor['type']).'/'.rawurlencode($descriptor['id']).$suffix.'.json';
+    $cacheKey=hash('sha256','stremio-catalog-v2|'.$addon['id'].'|'.$url);
+    $st=$db->prepare('SELECT body FROM cache WHERE k=? AND expires>?');$st->execute([$cacheKey,time()]);
+    $raw=$st->fetchColumn();
+    if(is_string($raw)){$cached=json_decode($raw,true);if(is_array($cached)){foreach($cached['tiles']??[] as $tile)gv_index_native($db,(int)$addon['id'],$descriptor['type'],$tile['id'],[],$tile['title'],$addon['name'].' - '.$descriptor['name'],$tile['poster']);return $cached;}}
+    try{$data=gv_http_json($url,[],30,null);}catch(Throwable $e){$st=$db->prepare('SELECT body FROM cache WHERE k=?');$st->execute([$cacheKey]);$old=json_decode((string)$st->fetchColumn(),true);if(is_array($old))return $old;throw $e;} $metas=is_array($data['metas']??null)?$data['metas']:[];
+    $tiles=[];$seen=[];$type=$descriptor['type']==='series'?'tv':$descriptor['type'];
+    foreach(array_slice($metas,0,150) as $item){
+        if(!is_array($item)||!empty($item['adult'])||!empty($item['isAdult']))continue;
+        if(is_string($item['type']??null)&&$item['type']!==$descriptor['type']&&!($descriptor['type']==='series'&&$item['type']==='tv'))continue;
+        $id=gv_scalar($item['id']??'',512);if($id===''||isset($seen[$id]))continue;$seen[$id]=true;
+        [$tmdb,$imdb]=in_array($type,['movie','tv'],true)?gv_catalog_meta_ids($item,$type):[0,''];
+        $tiles[]=['id'=>$id,'tmdb'=>$tmdb,'imdb'=>$imdb,'type'=>$type,'native_type'=>$descriptor['type'],'title'=>gv_text($item['name']??$item['title']??'Untitled',220),'year'=>gv_text($item['releaseInfo']??$item['year']??'',24),'poster'=>gv_catalog_poster($item['poster']??'')];
+    }
+    $result=['tiles'=>$tiles,'count'=>count($metas)];
+    $db->prepare('INSERT INTO cache(k,body,expires) VALUES(?,?,?) ON CONFLICT(k) DO UPDATE SET body=excluded.body,expires=excluded.expires')->execute([$cacheKey,json_encode($result,JSON_THROW_ON_ERROR|JSON_INVALID_UTF8_SUBSTITUTE),time()+600]);
+    foreach($tiles as $tile)gv_index_native($db,(int)$addon['id'],$descriptor['type'],$tile['id'],[],$tile['title'],$addon['name'].' - '.$descriptor['name'],$tile['poster']);
+    return $result;
+}
+function gv_native_meta(PDO $db,string $key,int $addonId,string $type,string $metaId): array {
+    $st=$db->prepare('SELECT * FROM addons WHERE id=? AND enabled=1');$st->execute([$addonId]);$addon=$st->fetch();
+    if(!$addon)throw new GvError('This add-on is no longer enabled.');
+    $manifest=gv_manifest_url(gv_open($addon['manifest_enc'],$key));
+    $base=substr($manifest,0,-strlen('/manifest.json'));
+    $meta=[];
+    try{$response=gv_http_json($base.'/meta/'.rawurlencode($type).'/'.rawurlencode($metaId).'.json',[],20,null);$meta=is_array($response['meta']??null)?$response['meta']:[];}catch(Throwable $e){}
+    if(!empty($meta['adult'])||!empty($meta['isAdult']))throw new GvError('This catalog does not support adult-only titles.');
+    if($meta)gv_index_native($db,$addonId,$type,$metaId,$meta,gv_text($meta['name']??$meta['title']??$metaId,220),$addon['name'],gv_catalog_poster($meta['poster']??''));
+    return $meta;
+}
+function gv_native_target(int $addon,string $type,string $id,string $catalog='',array $extra=[]): array {
+    return ['view'=>'addon_title','addon'=>$addon,'native_type'=>$type,'meta'=>$id,'catalog'=>$catalog,'extra'=>$extra];
+}
+function gv_size_bytes(array $stream,array $hints): ?int {
+    foreach([$hints['videoSize']??null,$hints['fileSize']??null,$hints['size']??null,$stream['videoSize']??null,$stream['fileSize']??null,$stream['size']??null] as $v){
+        if(is_numeric($v)&&is_finite((float)$v)&&(float)$v>0&&(float)$v<=1e15)return (int)round((float)$v);
+    }
+    $text=implode(' ',array_map(static fn($v)=>gv_text($v,4096),[$hints['videoSize']??'',$hints['fileSize']??'',$hints['size']??'',$stream['videoSize']??'',$stream['fileSize']??'',$stream['size']??'',$stream['name']??'',$stream['title']??'',$stream['description']??'']));
+    if(!preg_match('/(?<![\d.,])(\d+(?:[.,]\d+)?)\s*(TiB|TB|GiB|GB|MiB|MB|KiB|KB|bytes?)\b(?!\s*\/)/iu',$text,$m))return null;
+    $multipliers=['tib'=>1099511627776,'tb'=>1000000000000,'gib'=>1073741824,'gb'=>1000000000,'mib'=>1048576,'mb'=>1000000,'kib'=>1024,'kb'=>1000,'byte'=>1,'bytes'=>1];
+    $bytes=(float)str_replace(',','.',$m[1])*$multipliers[strtolower($m[2])];
+    return is_finite($bytes)&&$bytes>0&&$bytes<=1e15?(int)round($bytes):null;
+}
+function gv_size_label(?int $size): string {
+    if($size===null)return 'Size unknown';
+    return $size>=1000000000?number_format($size/1000000000,2,'.','').' GB':($size>=1000000?number_format($size/1000000,1,'.','').' MB':number_format($size/1000,1,'.','').' KB');
+}
+function gv_stream_language(array $stream,array $hints): string {
+    $languageMap=[
+        'English'=>['english','eng'],'Spanish'=>['spanish','espanol','spa'],'Hindi'=>['hindi','hin'],
+        'French'=>['french','francais','fre','fra'],'German'=>['german','deutsch','ger','deu'],
+        'Italian'=>['italian','ita'],'Portuguese'=>['portuguese','por'],'Japanese'=>['japanese','jpn'],
+        'Korean'=>['korean','kor'],'Chinese'=>['chinese','mandarin','cantonese','chi','zho'],
+        'Arabic'=>['arabic','ara'],'Russian'=>['russian','rus'],'Turkish'=>['turkish','tur'],
+        'Dutch'=>['dutch','nld'],'Polish'=>['polish','pol'],'Ukrainian'=>['ukrainian','ukr'],
+        'Bengali'=>['bengali','bangla','ben'],'Tamil'=>['tamil','tam'],'Telugu'=>['telugu','tel'],
+        'Malayalam'=>['malayalam','mal'],'Kannada'=>['kannada','kan'],'Marathi'=>['marathi','mar'],
+        'Punjabi'=>['punjabi','pan'],'Urdu'=>['urdu','urd'],'Indonesian'=>['indonesian','ind'],
+        'Vietnamese'=>['vietnamese','vie'],'Thai'=>['thai','tha'],'Swedish'=>['swedish','swe'],
+        'Danish'=>['danish','dan'],'Norwegian'=>['norwegian','nor'],'Finnish'=>['finnish','fin'],
+        'Czech'=>['czech','ces'],'Hungarian'=>['hungarian','hun'],'Romanian'=>['romanian','ron'],
+        'Greek'=>['greek','ell'],'Hebrew'=>['hebrew','heb'],'Persian'=>['persian','farsi','fas'],
+        'Filipino'=>['filipino','tagalog','fil'],'Malay'=>['malay','msa'],'Nepali'=>['nepali','nep'],
+        'Gujarati'=>['gujarati','guj']
+    ];
+    $explicit=[];
+    foreach(['language','languages','lang','audio','audioLanguage','audioLanguages'] as $field){
+        foreach([$stream[$field]??null,$hints[$field]??null] as $value){
+            if(is_scalar($value))$explicit[]=(string)$value;
+            elseif(is_array($value))foreach($value as $entry)if(is_scalar($entry))$explicit[]=(string)$entry;
+        }
+    }
+    $explicitText=strtolower(implode(' ',$explicit));
+    $visibleText=strtolower(implode(' ',array_map(static fn($v)=>is_scalar($v)?(string)$v:'',[
+        $stream['name']??'',$stream['title']??'',$stream['description']??'',$stream['filename']??'',$hints['filename']??'',$explicitText
+    ])));
+    $found=[];
+    foreach($languageMap as $language=>$aliases){
+        foreach($aliases as $alias){
+            if(preg_match('~(?<![a-z])'.preg_quote($alias,'~').'(?![a-z])~i',$visibleText)){
+                $found[]=$language;break;
+            }
+        }
+    }
+    {
+        $codeMap=['en'=>'English','es'=>'Spanish','hi'=>'Hindi','fr'=>'French','de'=>'German','it'=>'Italian','pt'=>'Portuguese','ja'=>'Japanese','ko'=>'Korean','zh'=>'Chinese','ar'=>'Arabic','ru'=>'Russian','tr'=>'Turkish','nl'=>'Dutch','pl'=>'Polish','uk'=>'Ukrainian','bn'=>'Bengali','ta'=>'Tamil','te'=>'Telugu','ml'=>'Malayalam','kn'=>'Kannada','mr'=>'Marathi','pa'=>'Punjabi','ur'=>'Urdu','id'=>'Indonesian','vi'=>'Vietnamese','th'=>'Thai','sv'=>'Swedish','da'=>'Danish','no'=>'Norwegian','fi'=>'Finnish','cs'=>'Czech','hu'=>'Hungarian','ro'=>'Romanian','el'=>'Greek','he'=>'Hebrew','fa'=>'Persian','tl'=>'Filipino','ms'=>'Malay','ne'=>'Nepali','gu'=>'Gujarati'];
+        foreach(preg_split('/[^a-z]+/',$explicitText,-1,PREG_SPLIT_NO_EMPTY) as $code)if(isset($codeMap[$code])&&!in_array($codeMap[$code],$found,true))$found[]=$codeMap[$code];
+    }
+    return $found?implode(' / ',$found):'Unknown';
+}
+function gv_stream_order(array $a,array $b,string $quality): int {
+    $rank=static function($v){$lang=$v['language']??'Unknown';return $lang==='English'?0:(str_contains($lang,'English')?1:($lang==='Unknown'?2:3));};
+    $languageOrder=$rank($a)<=>$rank($b);
+    if($languageOrder!==0)return $languageOrder;
+    // Never guess a size from resolution. Reported sizes first, unknown sizes
+    // after those, then the optional quality preference as a tiebreaker.
+    $order=($a['size']??PHP_INT_MAX)<=>($b['size']??PHP_INT_MAX);
+    if($order!==0)return $order;
+    if($quality!=='auto'){
+        $pref=(int)str_contains($b['label'].' '.$b['detail'],$quality)<=>(int)str_contains($a['label'].' '.$a['detail'],$quality);
+        if($pref!==0)return $pref;
+    }
+    return [$a['providerOrder'],$a['streamOrder']]<=>[$b['providerOrder'],$b['streamOrder']];
+}
+function gv_media_header_value(mixed $value,int $max=4096): ?string {
+    if(!is_scalar($value))return null;
+    $value=(string)$value;
+    return $value!==''&&strlen($value)<=$max&&!preg_match('/[\x00\r\n]/',$value)?$value:null;
+}
+function gv_media_proxy_headers(array $stream,array $hints): ?array {
+    $request=[];$response=[];$present=false;$total=0;
+    $blocked=['host'=>true,'content-length'=>true,'transfer-encoding'=>true,'connection'=>true,'proxy-connection'=>true,'upgrade'=>true,'te'=>true,'trailer'=>true,'range'=>true,'if-range'=>true,'accept-encoding'=>true];
+    $responseAllowed=['content-type'=>true,'content-disposition'=>true,'cache-control'=>true,'accept-ranges'=>true];
+    foreach([$stream['proxyHeaders']??null,$hints['proxyHeaders']??null] as $proxy){
+        if($proxy===null||$proxy===[])continue;
+        $present=true;if(!is_array($proxy))return null;
+        foreach(['request','response'] as $direction){
+            $map=$proxy[$direction]??[];if($map===null)$map=[];if(!is_array($map))return null;
+            foreach($map as $name=>$value){
+                if(!is_string($name)||!preg_match('/^[A-Za-z0-9!#$%&\'*+.^_`|~-]{1,64}$/D',$name))return null;
+                $lower=strtolower($name);$value=gv_media_header_value($value);if($value===null)return null;
+                $total+=strlen($name)+strlen($value);if($total>8192)return null;
+                if($direction==='request'){
+                    if(isset($blocked[$lower]))continue; // Transport headers are managed by the gateway.
+                    $request[$lower]=['name'=>$name,'value'=>$value];
+                }elseif(isset($responseAllowed[$lower]))$response[$lower]=$value;
+            }
+        }
+    }
+    return ['request'=>$request,'response'=>$response,'present'=>$present];
+}
+function gv_b64url_encode(string $raw): string { return rtrim(strtr(base64_encode($raw),'+/','-_'),'='); }
+function gv_b64url_decode(string $encoded): string|false {
+    if($encoded===''||!preg_match('/^[A-Za-z0-9_-]+$/D',$encoded))return false;
+    $padding=(4-strlen($encoded)%4)%4;
+    return base64_decode(strtr($encoded,'-_','+/').str_repeat('=',$padding),true);
+}
+function gv_media_cookie_lines(mixed $lines): array {
+    if(!is_array($lines))return [];
+    $out=[];$total=0;
+    foreach($lines as $line){
+        if(!is_string($line)||$line===''||strlen($line)>2048||preg_match('/[\x00\r\n]/',$line))continue;
+        // libcurl's cookie list uses the seven-column Netscape format.
+        if(substr_count($line,"\t")<6)continue;
+        $total+=strlen($line);if($total>8192||count($out)>=16)break;
+        $out[]=$line;
+    }
+    return $out;
+}
+function gv_media_shared_cookies(mixed $share): array {
+    if(!defined('CURLINFO_COOKIELIST')||(!is_object($share)&&!is_resource($share)))return [];
+    $ch=curl_init();if(!$ch)return [];
+    try{
+        if(!curl_setopt_array($ch,[CURLOPT_COOKIEFILE=>'',CURLOPT_SHARE=>$share]))return [];
+        return gv_media_cookie_lines(curl_getinfo($ch,CURLINFO_COOKIELIST));
+    }finally{curl_close($ch);}
+}
+function gv_media_ticket(string $url,string $mime,array $proxyHeaders,array $cookies,int $expires,string $key,bool $external=false,string $mediaTitle=''): string {
+    gv_url_parts($url,null);
+    $payload=['v'=>1,'u'=>$url,'m'=>gv_text($mime,100),'h'=>$proxyHeaders['request']??[],'r'=>$proxyHeaders['response']??[],'c'=>gv_media_cookie_lines($cookies),'e'=>$expires,'s'=>hash('sha256',session_id()),'x'=>$external,'t'=>gv_text($mediaTitle,240)];
+    $json=json_encode($payload,JSON_THROW_ON_ERROR|JSON_UNESCAPED_SLASHES|JSON_INVALID_UTF8_SUBSTITUTE);
+    $sealed=base64_decode(gv_seal($json,$key),true);if($sealed===false)throw new GvError('Unable to protect the media route.');
+    $ticket=gv_b64url_encode($sealed);if(strlen($ticket)>7600)throw new GvError('The protected media route is too large.');
+    return $ticket;
+}
+function gv_media_ticket_open(string $ticket,string $key): array {
+    if(strlen($ticket)<40||strlen($ticket)>7600)throw new GvError('Invalid media route.');
+    $raw=gv_b64url_decode($ticket);if($raw===false)throw new GvError('Invalid media route.');
+    $json=gv_open(base64_encode($raw),$key);
+    try{$payload=json_decode($json,true,32,JSON_THROW_ON_ERROR);}catch(JsonException $e){throw new GvError('Invalid media route.');}
+    if(!is_array($payload)||($payload['v']??null)!==1||!is_string($payload['u']??null)||!is_int($payload['e']??null)||!is_string($payload['s']??null))throw new GvError('Invalid media route.');
+    if($payload['e']<time()-30||$payload['e']>time()+86400||(($payload['x']??false)!==true&&!hash_equals(hash('sha256',session_id()),$payload['s'])))throw new GvError('This media route has expired. Reload the player.');
+    gv_url_parts($payload['u'],null);
+    $request=is_array($payload['h']??null)?$payload['h']:[];$response=is_array($payload['r']??null)?$payload['r']:[];
+    foreach($request as $lower=>$entry){
+        if(!is_string($lower)||!is_array($entry)||!is_string($entry['name']??null)||gv_media_header_value($entry['value']??null)===null)throw new GvError('Invalid media headers.');
+    }
+    foreach($response as $name=>$value)if(!is_string($name)||gv_media_header_value($value)===null)throw new GvError('Invalid media headers.');
+    $payload['h']=$request;$payload['r']=$response;$payload['c']=gv_media_cookie_lines($payload['c']??[]);
+    $payload['m']=gv_text($payload['m']??'',100);
+    return $payload;
+}
+function gv_media_url(string $ticket,bool $absolute=false,string $title='',string $parameter='ticket'): string {
+    $name=trim(preg_replace('~[^\p{L}\p{N} ._-]+~u',' ',gv_text($title,150))??'');
+    $name=trim($name,'. ');
+    $suffix=$name!==''?'/'.rawurlencode($name):'';
+    $route=$absolute?gv_base().'stream.php'.$suffix.'?'.http_build_query([$parameter=>$ticket],'','&',PHP_QUERY_RFC3986):gv_url(['view'=>'media','ticket'=>$ticket]);
+    if(!$absolute)return $route;
+    $host=(string)($_SERVER['HTTP_HOST']??'');
+    if(!preg_match('~^(?:[a-z0-9.-]+|\[[a-f0-9:]+\])(?::[0-9]{1,5})?$~iD',$host))throw new GvError('Invalid hosting domain.');
+    return (gv_https()?'https':'http').'://'.$host.$route;
+}
+function gv_media_gateway_needed(array $candidate): bool {
+    $mime=strtolower((string)($candidate['mime']??''));
+    if(str_contains($mime,'dash+xml'))return false;
+    if(!empty($candidate['proxyHeaders']['present']))return true;
+    if(str_contains($mime,'mpegurl')||str_contains($mime,'mp2t')||str_contains($mime,'x-flv'))return true;
+    $path=strtolower((string)(parse_url((string)$candidate['url'],PHP_URL_PATH)??''));
+    if(preg_match('/\.(?:m3u8?|ts|m2ts|mts|flv)(?:\/|$)/D',$path))return true;
+    // Unknown extensionless links commonly redirect to HLS. Known direct files
+    // remain direct so PHP does not relay an entire ordinary MP4 unnecessarily.
+    return !preg_match('/\.(?:mp4|m4v|webm|ogv|ogg|mov|mkv|avi|mp3|m4a|wav|flac)(?:\/|$)/D',$path);
+}
+function gv_media_normalize_path(string $path): string {
+    $trailing=str_ends_with($path,'/');$parts=[];
+    foreach(explode('/',$path) as $part){
+        if($part===''||$part==='.')continue;
+        if($part==='..'){array_pop($parts);continue;}
+        $parts[]=$part;
+    }
+    return '/'.implode('/',$parts).($trailing&&$parts?'/':'');
+}
+function gv_media_resolve_url(string $base,string $reference): string {
+    $reference=trim(html_entity_decode($reference,ENT_QUOTES|ENT_HTML5,'UTF-8'));
+    if($reference===''||strlen($reference)>8192||preg_match('/[\x00-\x1f\x7f]/',$reference))throw new GvError('Invalid playlist media URL.');
+    if(str_starts_with(strtolower($reference),'data:'))return $reference;
+    $reference=preg_replace('/#.*$/D','',$reference)??$reference;
+    $reference=str_replace(' ','%20',$reference);
+    if(str_starts_with($reference,'//'))$resolved='https:'.$reference;
+    elseif(preg_match('/^[A-Za-z][A-Za-z0-9+.-]*:/D',$reference))$resolved=$reference;
+    else{
+        [$bp,$host]=gv_url_parts($base,null);$basePath=(string)($bp['path']??'/');
+        if(str_starts_with($reference,'?'))$resolved='https://'.$host.$basePath.$reference;
+        else{
+            $query='';$refPath=$reference;
+            if(($at=strpos($reference,'?'))!==false){$refPath=substr($reference,0,$at);$query=substr($reference,$at);}
+            $path=str_starts_with($refPath,'/')?$refPath:rtrim(str_replace('\\','/',dirname($basePath)),'/').'/'.$refPath;
+            $resolved='https://'.$host.gv_media_normalize_path($path).$query;
+        }
+    }
+    gv_url_parts($resolved,null);return $resolved;
+}
+function gv_media_child_mime(string $url): string {
+    $path=strtolower((string)(parse_url($url,PHP_URL_PATH)??''));
+    return preg_match('/\.m3u8?(?:\/|$)/D',$path)?'application/vnd.apple.mpegurl':'';
+}
+function gv_media_rewrite_hls(string $body,string $base,array $payload,array $cookies,string $key): string {
+    $memo=[];
+    $route=static function(string $reference)use(&$memo,$base,$payload,$cookies,$key):string{
+        if(str_starts_with(strtolower(trim($reference)),'data:'))return $reference;
+        try{
+            $target=gv_media_resolve_url($base,$reference);
+            if(isset($memo[$target]))return $memo[$target];
+            // Request authorization carries into every HLS child. A response
+            // content-type override belongs only to the parent URL; copying it
+            // to binary segments could misclassify them as playlists.
+            $ticket=gv_media_ticket($target,gv_media_child_mime($target),['request'=>$payload['h'],'response'=>[]],$cookies,(int)$payload['e'],$key,($payload['x']??false)===true);
+            return $memo[$target]=gv_media_url($ticket,($payload['x']??false)===true);
+        }catch(Throwable $e){if(($payload['x']??false)===true)throw new GvError('Unable to protect playlist media URL.');return $reference;}
+    };
+    $body=str_replace(["\r\n","\r"],"\n",$body);$lines=explode("\n",$body);
+    foreach($lines as &$line){
+        if(str_starts_with($line,'#')){
+            $line=preg_replace_callback('/\bURI="([^"]+)"/i',static fn($m)=>'URI="'.$route($m[1]).'"',$line)??$line;
+        }elseif(trim($line)!=='')$line=$route(trim($line));
+    }
+    unset($line);return implode("\n",$lines);
+}
+function gv_media_output_headers(int $status,array $upstream,bool $playlist,array $overrides,int $length=0,string $mediaTitle=''): void {
+    foreach(['Content-Type','Content-Length','Content-Range','Accept-Ranges','Content-Encoding','Location','Set-Cookie'] as $name)header_remove($name);
+    http_response_code($status);
+    $type=$overrides['content-type']??($upstream['content-type']??'');
+    if(defined('GV_STREAM_ENTRY')&&!$playlist&&isset($upstream['content-encoding'])&&strtolower($upstream['content-encoding'])!=='identity')header('Content-Encoding: '.$upstream['content-encoding']);
+    if($playlist)$type='application/vnd.apple.mpegurl';
+    if(!is_string($type)||$type===''||preg_match('/[\r\n]/',$type))$type='application/octet-stream';
+    header('Content-Type: '.$type);
+    if(defined('GV_STREAM_ENTRY')){header_remove('Content-Disposition');$name=trim(preg_replace('~[\x00-\x1f\x7f"/\x5c]~u','_',$mediaTitle)??'');
+        if($name!==''){
+            $fallback=preg_replace('/[^a-zA-Z0-9 ._-]/','_',$name)?:'Video';
+            header('Content-Disposition: inline; filename="'.$fallback.'"; filename*=UTF-8\'\''.rawurlencode($name));
+        }else header('Content-Disposition: inline');}
+    if(!$playlist && ($_GET['download']??'')==='1' && in_array($status,[200,206],true) && preg_match('~^video/(mp4|webm|ogg|quicktime|x-matroska|x-msvideo)(?:;|$)~i',$type,$match)){
+        $ext=['mp4'=>'mp4','webm'=>'webm','ogg'=>'ogv','quicktime'=>'mov','x-matroska'=>'mkv','x-msvideo'=>'avi'][strtolower($match[1])];
+        header('Content-Disposition: attachment; filename="GameChanger-video.'.$ext.'"');
+    }
+    if($playlist)header('Content-Length: '.$length);
+    else{
+        foreach(['content-length'=>'Content-Length','content-range'=>'Content-Range','accept-ranges'=>'Accept-Ranges','last-modified'=>'Last-Modified','etag'=>'ETag'] as $key=>$name){
+            $value=$upstream[$key]??null;if(is_string($value)&&$value!==''&&!preg_match('/[\r\n]/',$value))header($name.': '.$value);
+        }
+    }
+    header('Cache-Control: private, no-store');
+    header('X-Content-Type-Options: nosniff');
+}
+function gv_media_fail(int $status,string $message): never {
+    if(!headers_sent()){
+        foreach(['Content-Length','Content-Range','Accept-Ranges','Content-Encoding','Location','Set-Cookie'] as $name)header_remove($name);
+        http_response_code($status);header('Content-Type: text/plain; charset=utf-8');header('Cache-Control: no-store');
+        if(($_SERVER['REQUEST_METHOD']??'GET')!=='HEAD')echo $message;
+    }
+    exit;
+}
+function gv_media_serve(string $key): never {
+    $method=strtoupper((string)($_SERVER['REQUEST_METHOD']??'GET'));
+    if(!in_array($method,['GET','HEAD'],true))gv_media_fail(405,'Method not allowed.');
+    try{$payload=gv_media_ticket_open(gv_scalar($_GET['ticket']??'',8000),$key);}
+    catch(Throwable $e){gv_media_fail(403,$e instanceof GvError?$e->getMessage():'Invalid media route.');}
+    $range=(string)($_SERVER['HTTP_RANGE']??'');
+    if($range!==''&&!preg_match('/^bytes=(?:[0-9]+-[0-9]*|-[0-9]+)$/D',$range))gv_media_fail(416,'Invalid byte range.');
+    $ifRange=gv_media_header_value($_SERVER['HTTP_IF_RANGE']??'',512)??'';
+    if(session_status()===PHP_SESSION_ACTIVE)session_write_close();
+    if(($payload['x']??false)===true){
+        @ini_set('zlib.output_compression','0');
+        while(ob_get_level()>0){if(!@ob_end_clean())break;}
+        header('X-Accel-Buffering: no');
+    }
+    if(function_exists('set_time_limit'))@set_time_limit(0);
+    $current=$payload['u'];$cookies=$payload['c'];$redirects=0;$addressAttempt=0;
+    while(true){
+        try{[$parts,$host]=gv_url_parts($current,null);$ips=gv_public_ips($host);$ip=$ips[$addressAttempt]??$ips[0];}catch(Throwable $e){gv_media_fail(502,'The media destination is unavailable: '.($e instanceof GvError?$e->getMessage():'DNS validation failed.'));}
+        $state=(object)['status'=>0,'headers'=>[],'playlist'=>null,'sniff'=>'','body'=>'','tooLarge'=>false,'sent'=>false];
+        $ch=curl_init($current);if(!$ch)gv_media_fail(502,'Unable to initialize the media connection.');
+        $requestHeaders=['Accept: */*','Accept-Encoding: identity'];
+        foreach($payload['h'] as $entry)$requestHeaders[]=$entry['name'].': '.$entry['value'];
+        if($range!=='')$requestHeaders[]='Range: '.$range;if($ifRange!=='')$requestHeaders[]='If-Range: '.$ifRange;
+        $ok=curl_setopt_array($ch,[CURLOPT_PROXY=>'',CURLOPT_PROTOCOLS=>CURLPROTO_HTTPS,CURLOPT_FOLLOWLOCATION=>false,
+            CURLOPT_SSL_VERIFYHOST=>2,CURLOPT_SSL_VERIFYPEER=>true,CURLOPT_IPRESOLVE=>CURL_IPRESOLVE_V4,CURLOPT_RESOLVE=>[$host.':443:'.$ip],
+            CURLOPT_CONNECTTIMEOUT=>10,CURLOPT_TIMEOUT=>0,CURLOPT_LOW_SPEED_LIMIT=>1,CURLOPT_LOW_SPEED_TIME=>45,CURLOPT_NOSIGNAL=>true,CURLOPT_HTTPHEADER=>$requestHeaders,
+            CURLOPT_USERAGENT=>'GameChanger-VOD-Gateway/'.GV_VERSION,CURLOPT_ENCODING=>'identity',CURLOPT_COOKIEFILE=>'',CURLOPT_RETURNTRANSFER=>false,
+            CURLOPT_HTTP_VERSION=>($payload['x']??false)===true?CURL_HTTP_VERSION_1_1:CURL_HTTP_VERSION_NONE,
+            CURLOPT_HTTP_CONTENT_DECODING=>($payload['x']??false)!==true,
+            CURLOPT_NOBODY=>$method==='HEAD',CURLOPT_HEADERFUNCTION=>static function($ch,$line)use($state){
+                $length=strlen($line);$trim=trim($line);
+                if(preg_match('/^HTTP\/\S+\s+([0-9]{3})/i',$trim,$match)){$state->status=(int)$match[1];$state->headers=[];return $length;}
+                if($trim!==''&&($at=strpos($line,':'))!==false){
+                    $name=strtolower(trim(substr($line,0,$at)));$value=trim(substr($line,$at+1));
+                    if($name!==''&&!isset($state->headers[$name]))$state->headers[$name]=$value;
+                }
+                return $length;
+            },CURLOPT_WRITEFUNCTION=>static function($ch,$chunk)use($state,$current,$payload){
+                $received=strlen($chunk);$length=$received;$status=$state->status;
+                if(($status>=300&&$status<400)||$status<200||$status>=300)return $length;
+                if(($payload['x']??false)===true && preg_match('~^(?:text/html|application/xhtml\+xml)\b~i',(string)($state->headers['content-type']??'')))gv_media_fail(502,'The media provider returned a web page instead of video.');
+                if($state->playlist===null){
+                    $type=strtolower((string)($payload['r']['content-type']??($state->headers['content-type']??$payload['m'])));
+                    $path=strtolower((string)(parse_url($current,PHP_URL_PATH)??''));
+                    if(str_contains($type,'mpegurl')||preg_match('/\.m3u8?(?:\/|$)/D',$path))$state->playlist=true;
+                    else{
+                        $state->sniff.=$chunk;$probe=ltrim($state->sniff,"\xEF\xBB\xBF \t\r\n");
+                        if(str_starts_with($probe,'#EXTM3U')){
+                            $state->playlist=true;$chunk=$state->sniff;$state->sniff='';$length=strlen($chunk);
+                        }
+                        elseif(strlen($state->sniff)<16)return $length;
+                        else{
+                            $state->playlist=false;$chunk=$state->sniff;$state->sniff='';$length=strlen($chunk);
+                        }
+                    }
+                }
+                if($state->playlist){
+                    if(strlen($state->body)+$length>8*1024*1024){$state->tooLarge=true;return 0;}
+                    $state->body.=$chunk;return $received;
+                }
+                if(!$state->sent){gv_media_output_headers($status,$state->headers,false,$payload['r'],0,(string)($payload['t']??''));$state->sent=true;}
+                echo $chunk;if(function_exists('flush'))@flush();
+                return connection_aborted()?0:$received;
+            }]);
+        if(!$ok){curl_close($ch);gv_media_fail(502,'Unable to configure the media connection.');}
+        foreach($cookies as $cookie)@curl_setopt($ch,CURLOPT_COOKIELIST,$cookie);
+        $result=curl_exec($ch);$errno=$result===false?(int)curl_errno($ch):0;
+        $status=$state->status?:((int)curl_getinfo($ch,CURLINFO_RESPONSE_CODE));
+        $timing=curl_getinfo($ch);
+        $phase=($timing['connect_time']??0)<=0?'TCP connection':((($timing['appconnect_time']??0)<=0)?'TLS handshake':((($timing['starttransfer_time']??0)<=0)?'Waiting for response':'Media transfer'));
+        $timingText=sprintf('stage: %s; DNS %.2fs; TCP %.2fs; TLS %.2fs; first byte %.2fs; total %.2fs',$phase,$timing['namelookup_time']??0,$timing['connect_time']??0,$timing['appconnect_time']??0,$timing['starttransfer_time']??0,$timing['total_time']??0);
+        $newCookies=defined('CURLINFO_COOKIELIST')?curl_getinfo($ch,CURLINFO_COOKIELIST):[];
+        if(is_array($newCookies))$cookies=gv_media_cookie_lines($newCookies);
+        curl_close($ch);
+        if($state->tooLarge)gv_media_fail(502,'The HLS playlist exceeded the safety limit.');
+        if($errno!==0){
+            if(connection_aborted()||$state->sent||headers_sent())exit;
+            // Retry only pre-response connection failures on another validated address.
+            if($status===0&&in_array($errno,[7,28],true)&&$addressAttempt+1<min(count($ips),3)){++$addressAttempt;continue;}
+            $reason=match($errno){6=>'DNS resolution failed',7=>'TCP connection failed',18=>'Incomplete upstream response',23=>'Media relay write failed',28=>'Connection or transfer timed out',35=>'TLS handshake failed',52=>'Provider returned an empty response',55=>'Upstream send failed',56=>'Upstream receive failed',60=>'TLS certificate verification failed',default=>'Upstream transport error'};
+            gv_media_fail(502,'The media provider connection failed: '.$reason.' (cURL '.$errno.', upstream HTTP '.$status.'; '.$timingText.').');
+        }
+        if($status>=300&&$status<400){
+            $location=$state->headers['location']??'';if(!is_string($location)||$location===''||++$redirects>5)gv_media_fail(502,'The media redirect could not be followed.');
+            try{$current=gv_media_resolve_url($current,$location);$addressAttempt=0;}catch(Throwable $e){gv_media_fail(502,'The media redirect is invalid.');}
+            continue;
+        }
+        if($status<200||$status>=300)gv_media_fail($status===404?404:502,'The media provider rejected this request (upstream HTTP '.$status.').');
+        if($method==='HEAD'){if(($payload['x']??false)===true && preg_match('~^(?:text/html|application/xhtml\+xml)\b~i',(string)($state->headers['content-type']??'')))gv_media_fail(502,'The media provider returned a web page instead of video.');gv_media_output_headers($status,$state->headers,false,$payload['r'],0,(string)($payload['t']??''));exit;}
+        if($state->playlist===null){
+            $probe=ltrim($state->sniff,"\xEF\xBB\xBF \t\r\n");$state->playlist=str_starts_with($probe,'#EXTM3U');
+            if($state->playlist)$state->body=$state->sniff;
+            elseif(!$state->sent){gv_media_output_headers($status,$state->headers,false,$payload['r'],0,(string)($payload['t']??''));$state->sent=true;echo $state->sniff;}
+        }
+        if($state->playlist){
+            try{$rewritten=gv_media_rewrite_hls($state->body,$current,$payload,$cookies,$key);}catch(Throwable $e){gv_media_fail(502,'Unable to protect playlist media URL.');}
+            gv_media_output_headers($status,$state->headers,true,$payload['r'],strlen($rewritten),(string)($payload['t']??''));
+            echo $rewritten;
+        }elseif(!$state->sent)gv_media_output_headers($status,$state->headers,false,$payload['r'],0,(string)($payload['t']??''));
+        exit;
+    }
+}
+function gv_candidates_from_stream_response(array $data,string $name,string $diagnostic,int $providerOrder,string $quality): array {
+    $list=is_array($data['streams']??null)?$data['streams']:[];$local=[];$n=0;$headerRequired=0;$drmRequired=0;$noDirect=0;$invalidMedia=0;$formatHints=0;
+    foreach($list as $stream){
+        ++$n;
+        if(!is_array($stream)||!is_string($stream['url']??null)||!empty($stream['infoHash'])){++$noDirect;continue;}
+        $hints=is_array($stream['behaviorHints']??null)?$stream['behaviorHints']:[];
+        if(!empty($stream['drm'])||!empty($hints['drm'])){++$drmRequired;continue;}
+        $proxyHeaders=gv_media_proxy_headers($stream,$hints);
+        if($proxyHeaders===null){++$headerRequired;continue;}
+        // notWebReady by itself is a format/transport hint, not a DRM
+        // or authorization flag. HTTPS HLS/DASH and other media can be
+        // attempted by the existing format engines without a proxy.
+        $url=trim($stream['url']);
+        if(str_starts_with($url,'//'))$url='https:'.$url;
+        try{[$parts,$host]=gv_url_parts($url,null);}catch(GvError $e){++$invalidMedia;continue;}
+        $path=(string)($parts['path']??'');
+        if(preg_match('/\.(?:torrent|zip|rar|7z|exe|pdf|html?)(?:\/|$)/i',$path)){++$invalidMedia;continue;}
+        $mime=gv_text($stream['mimeType']??$stream['contentType']??'',100);
+        if(preg_match('~^(?:text/html|application/(?:zip|x-bittorrent|pdf))\b~i',$mime)){++$invalidMedia;continue;}
+        if(!empty($hints['notWebReady']))++$formatHints;
+        $label=gv_text($stream['name']??$stream['title']??'Direct video',200);
+        $detail=gv_text($stream['description']??$stream['title']??'',250);
+        // Android uses the source label/description to recognize extensionless
+        // HLS and DASH endpoints without a preliminary media request.
+        $formatHint=gv_text($stream['title']??'',200).' '.$label.' '.$detail;
+        if($mime===''||strtolower($mime)==='application/octet-stream'){
+            $declared=$proxyHeaders['response']['content-type']??'';
+            if(is_string($declared)&&$declared!=='')$mime=gv_text($declared,100);
+            if(preg_match('/\b(?:hls|m3u8)\b/i',$formatHint))$mime='application/vnd.apple.mpegurl';
+            elseif(preg_match('/\b(?:dash|mpd)\b/i',$formatHint))$mime='application/dash+xml';
+        }
+        // Header-bearing DASH needs manifest and segment rewriting that this
+        // PHP gateway intentionally does not guess. HLS and direct URL streams
+        // are routed safely below; plain DASH remains available to dash.js.
+        if(!empty($proxyHeaders['present'])&&str_contains(strtolower($mime),'dash+xml')){++$headerRequired;continue;}
+        $local[]=['provider'=>$name,'label'=>$label!==''?$label:'Direct video','detail'=>$detail,'language'=>gv_stream_language($stream,$hints),'url'=>$url,'host'=>$host,'mime'=>$mime,'proxyHeaders'=>$proxyHeaders,'size'=>gv_size_bytes($stream,$hints),'providerOrder'=>$providerOrder,'streamOrder'=>$n];
+    }
+    // Rank the provider's whole response before bounding retained candidates.
+    usort($local,static fn($a,$b)=>gv_stream_order($a,$b,$quality));
+    $summary=$diagnostic.': '.count($local).' browser HTTPS candidate(s) from '.count($list).' returned entries.'
+        .($formatHints?' '.$formatHints.' carry a non-MP4/web-readiness hint and will be attempted.':'')
+        .($headerRequired?' '.$headerRequired.' contain unsupported or unsafe proxy headers.':'')
+        .($drmRequired?' '.$drmRequired.' require DRM.':'')
+        .($noDirect?' '.$noDirect.' have no direct HTTPS media URL.':'')
+        .($invalidMedia?' '.$invalidMedia.' failed HTTPS or media validation.':'');
+    return [$local,$summary];
+}
+// Routing hint only. It never grants permission or bypasses provider validation.
+function gv_android_bot(): bool {
+    if(defined('GV_ADMIN_ENTRY')||defined('GV_STREAM_ENTRY')||($_GET['view']??'')!=='watch')return false;
+    if(($_SERVER['HTTP_X_REQUESTED_WITH']??'')==='com.gamechanger.iptv')return true;
+    if(!gv_player_only())return false;
+    $ua=$_SERVER['HTTP_USER_AGENT']??'';
+    return str_contains($ua,'(Linux; Android 12; Android TV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36')
+        ||(str_contains($ua,'Android')&&preg_match('/\bAFT[A-Z0-9]+\b/i',$ua)&&str_contains($ua,'wv)'));
+}
+function gv_bot_supported(array $c): bool {
+    $path=strtolower(rawurldecode((string)parse_url($c['url'],PHP_URL_PATH)));
+    $mime=strtolower(trim(explode(';',$c['mime'])[0]));
+    if(preg_match('~\.(mpd|flv)(?:/|$)~',$path)||str_contains($mime,'dash+xml')||str_contains($mime,'x-flv'))return false;
+    return preg_match('~\.(?:m3u8?|ts|m2ts|mts)(?:/|$)|\.(?:mp4|m4v)$~',$path)
+        ||str_contains($mime,'mpegurl')||in_array($mime,['video/mp4','video/mp2t'],true)
+        ||preg_match('~[?&](format|type)=(hls|m3u8|ts|mpegts|m2ts)(&|$)~i',$c['url']);
+}
+function gv_streams(PDO $db,string $key,string $type,string $imdb,int $tmdb,int $season,int $episode,bool $diagnose=false,int $nativeAddon=0,string $nativeType='',string $nativeId='',string $mediaTitle='',bool $bot=false): array {
+    $out=[];$warnings=[];$seen=[];$candidates=[];$requests=[];$providers=[];$addonType=$nativeAddon?$nativeType:($type==='tv'?'series':'movie');
+    $quality=gv_get($db,'quality','auto');
+    $rows=$db->query('SELECT a.*,m.body AS catalog_body,m.updated_at AS catalog_updated FROM addons a LEFT JOIN addon_catalog_info m ON m.addon_id=a.id WHERE a.enabled=1 ORDER BY a.sort_order,a.id')->fetchAll();
+    $manifests=[];$metadata=[];$pending=[];$configHints=[];$sessions=[];$manifestCookies=[];$manifestMode=[];$streamSessions=[];$infos=[];
+    foreach($rows as $index=>$addon){
+        if($nativeAddon&&(int)$addon['id']!==$nativeAddon)continue;
+        try{
+            $manifest=gv_manifest_url(gv_open($addon['manifest_enc'],$key));
+            $manifests[$index]=$manifest;
+            $info=is_string($addon['catalog_body']??null)?json_decode($addon['catalog_body'],true):null;
+            if(!is_array($info))$info=[];
+            $infos[$index]=$info;
+            $prefixes=$info['streamIds'][$addonType]??null;
+            $profileReady=is_array($prefixes)&&$prefixes;
+            $profileFresh=(int)($info['playbackManifestCheckedAt']??0)>time()-21600;
+            $sessionRequired=!empty($info['manifestSessionRequired']);
+            // Every provider lookup gets a private in-memory cookie jar. Some
+            // add-ons establish media cookies on the stream response rather
+            // than on manifest.json, including when capability data is cached.
+            $share=curl_share_init();
+            if(!$share||!curl_share_setopt($share,CURLSHOPT_SHARE,CURL_LOCK_DATA_COOKIE)){
+                if(is_object($share)||is_resource($share))curl_share_close($share);
+                throw new GvError('Unable to initialize the add-on HTTP session.');
+            }
+            $sessions[$index]=$share;
+            if($profileReady&&$profileFresh&&!$sessionRequired&&!$nativeAddon){
+                $metadata[$index]=$prefixes;
+                $configHints[$index]=!empty($info['configurable'])||!empty($info['configurationRequired']);
+                $manifestCookies[$index]=0;$manifestMode[$index]='cached capability profile';
+                continue;
+            }
+            // A manifest is fetched on the first play, every six hours, or when
+            // the provider proved that its manifest response establishes cookies.
+            // Cookies remain request-scoped and isolated per add-on.
+            $pending[$index]=$manifest;
+        }catch(Throwable $e){$warnings[]=$addon['name'].': '.($e instanceof GvError?$e->getMessage():'Source configuration unavailable.');}
+    }
+    $acceptManifest=static function(array $response)use(&$manifestCookies,&$manifestMode,&$warnings,&$metadata,&$configHints,&$infos,$rows,$nativeAddon,$addonType,$db): void {
+        [$index,$manifest,$error]=$response;
+        $manifestCookies[$index]=$response[3]??0;
+        $manifestMode[$index]='live manifest, cookies retained: '.$manifestCookies[$index];
+        if($error!==null){
+            $warnings[]=$rows[$index]['name'].': Manifest refresh: '.$error;
+            $cached=$infos[$index]['streamIds'][$addonType]??null;
+            if($nativeAddon||(is_array($cached)&&$cached)){
+                $metadata[$index]=$nativeAddon?['*']:$cached;
+                $configHints[$index]=!empty($infos[$index]['configurable'])||!empty($infos[$index]['configurationRequired']);
+                $manifestMode[$index]='stale cached capability profile';
+            }
+            return;
+        }
+        $info=gv_manifest_catalog_info($manifest);
+        if(is_array($infos[$index]['preferredStreamId']??null))$info['preferredStreamId']=$infos[$index]['preferredStreamId'];
+        $info['playbackManifestCheckedAt']=time();
+        $info['manifestSessionRequired']=$manifestCookies[$index]>0;
+        $infos[$index]=$info;
+        $metadata[$index]=$info['streamIds'][$addonType]??['tt'];
+        $configHints[$index]=!empty($info['configurable'])||!empty($info['configurationRequired']);
+        try{gv_store_catalog_info($db,(int)$rows[$index]['id'],$info);}catch(Throwable $e){/* Playback does not depend on saving the cache. */}
+    };
+    $identities=static function($index,$prefixes)use($nativeAddon,$nativeId,$imdb,$tmdb,$rows,&$warnings,&$infos,$addonType): array {
+        $ids=$nativeAddon?['native'=>$nativeId]:gv_deeplink_ids($prefixes,$imdb,$tmdb);
+        $name=$rows[$index]['name'];
+        if(!$ids){$warnings[]=$name.': No matching IMDb or TMDB identifier for the declared stream prefixes.';return [];}
+        $preferred=gv_scalar($infos[$index]['preferredStreamId'][$addonType]??'',16);
+        if(isset($ids[$preferred]))$ids=[$preferred=>$ids[$preferred]]+$ids;
+        return $ids;
+    };
+    $preferences=[];
+    if($bot){
+        // A completed manifest can enqueue its stream immediately, even while
+        // other manifests are loading. Each provider retains its own cookie jar.
+        $jobs=new SplQueue();$remaining=[];$kinds=[];
+        $queueStream=static function(int $index)use($jobs,&$remaining,&$kinds,$manifests,$nativeAddon,$addonType,$season,$episode): void {
+            if(empty($remaining[$index]))return;
+            $kind=array_key_first($remaining[$index]);$id=$remaining[$index][$kind];
+            unset($remaining[$index][$kind]);$kinds[$index]=$kind;
+            $id=$nativeAddon?str_replace('%3A',':',rawurlencode($id)):$id.($addonType==='series'?':'.$season.':'.$episode:'');
+            $base=substr($manifests[$index],0,-strlen('/manifest.json'));
+            $jobs->unshift([$index,$base.'/stream/'.$addonType.'/'.$id.'.json',GV_STREAM_TIMEOUT]);
+        };
+        foreach($pending as $index=>$url)$jobs->enqueue([$index,$url,15]);
+        foreach(array_reverse($metadata,true) as $index=>$prefixes){
+            $remaining[$index]=$identities($index,$prefixes);$queueStream($index);
+        }
+        foreach(gv_stream_batch([],GV_STREAM_TIMEOUT,$diagnose,$sessions,$jobs) as $response){
+            [$index,$data,$error]=$response;
+            if(!isset($kinds[$index])){
+                $acceptManifest($response);
+                if(isset($metadata[$index])){
+                    $remaining[$index]=$identities($index,$metadata[$index]);$queueStream($index);
+                }
+                continue;
+            }
+            $name=$rows[$index]['name'];$local=[];
+            if($error!==null)$warnings[]=$name.': '.$error;
+            else{
+                [$local,$summary]=gv_candidates_from_stream_response($data,$name,$name,$index,$quality);
+                $warnings[]=$summary;
+            }
+            $cookies=gv_media_shared_cookies($sessions[$index]);
+            foreach(array_slice($local,0,80) as $candidate){
+                $candidates[]=$candidate;
+                // Retain one backup only when it costs no extra host lookup.
+                if($out&&($candidate['host']!==$winnerHost||$candidate['url']===$out[0]['url']))continue;
+                if(!str_contains($candidate['language'],'English')||!gv_bot_supported($candidate))continue;
+                // Do not cancel the other requests until the host and protected
+                // ticket are usable. Do not consume a signed URL with a HEAD.
+                try{
+                    gv_public_ip($candidate['host']);
+                    $ticket=gv_media_ticket($candidate['url'],$candidate['mime'],$candidate['proxyHeaders'],$cookies,time()+14400,$key,true,$mediaTitle);
+                    $candidate['externalUrl']=gv_media_url($ticket,true,$mediaTitle);
+                }catch(Throwable $e){continue;}
+                $candidate['externalError']='';$candidate['directAllowed']=false;
+                $candidate['playbackUrl']=$candidate['externalUrl'];
+                $winnerHost=$candidate['host'];
+                unset($candidate['host'],$candidate['proxyHeaders']);
+                $out[]=$candidate;$preferences[$index]=$kinds[$index];
+                if(count($out)===2)break;
+            }
+            if($out)break;
+            $queueStream($index);
+        }
+    }else{
+        foreach(gv_stream_batch($pending,15,$diagnose,$sessions) as $response)$acceptManifest($response);
+        $alternates=[];
+        foreach($metadata as $index=>$prefixes){
+            $ids=$identities($index,$prefixes);if(!$ids)continue;
+            $name=$rows[$index]['name'];
+            $base=substr($manifests[$index],0,-strlen('/manifest.json'));
+            // Send one request first. For unrestricted/dual-ID manifests, a second
+            // identity is tried only if the first produces no browser-ready stream.
+            $kind=array_key_first($ids);$baseId=$ids[$kind];
+            $id=$nativeAddon?str_replace('%3A',':',rawurlencode($baseId)):$baseId.($addonType==='series'?':'.$season.':'.$episode:'');
+            $requestKey=$index.':'.$kind;
+            $requests[$requestKey]=$base.'/stream/'.$addonType.'/'.$id.'.json';
+            $providers[$requestKey]=[$name,$index,$kind,$id,$base];
+            $alternates[$requestKey]=array_slice($ids,1,null,true);
+            if(isset($sessions[$index]))$streamSessions[$requestKey]=$sessions[$index];
+        }
+        $fallbackRequests=[];$fallbackProviders=[];$fallbackSessions=[];
+        foreach(array_chunk($requests,GV_ADDON_BATCH_SIZE,true) as $wave)foreach(gv_stream_batch($wave,GV_STREAM_TIMEOUT,$diagnose,$streamSessions) as [$requestKey,$data,$error]){
+            [$name,$providerOrder,$kind,$videoId,$base]=$providers[$requestKey];
+            $diagnostic=$name.' ('.strtoupper($kind).')';
+            // The relative protocol endpoint is safe to show; the personalized
+            // provider URL/prefix is not.
+            if($diagnose)$diagnostic.=' GET /stream/'.$addonType.'/'.$videoId.'.json ('.($manifestMode[$providerOrder]??'manifest profile unavailable').')';
+            if($error!==null){
+                if($diagnose&&str_starts_with($error,'Provider returned HTTP 400.')&&!empty($configHints[$providerOrder]))$error.=' This add-on supports configuration; check that its provider-issued configured manifest URL is saved.';
+                $warnings[]=$diagnostic.': '.$error;
+                $local=[];
+            }else{
+                [$local,$summary]=gv_candidates_from_stream_response($data,$name,$diagnostic,$providerOrder,$quality);
+                $warnings[]=$summary;
+                foreach(array_slice($local,0,80) as $candidate)$candidates[]=$candidate;
+                if($local)$preferences[$providerOrder]=$kind;
+            }
+            if(!$local&&($alternate=array_key_first($alternates[$requestKey]??[]))!==null){
+                $baseId=$alternates[$requestKey][$alternate];
+                $alternateId=$baseId.($addonType==='series'?':'.$season.':'.$episode:'');
+                $fallbackKey=$providerOrder.':'.$alternate.':fallback';
+                $fallbackRequests[$fallbackKey]=$base.'/stream/'.$addonType.'/'.$alternateId.'.json';
+                $fallbackProviders[$fallbackKey]=[$name,$providerOrder,$alternate,$alternateId];
+                if(isset($sessions[$providerOrder]))$fallbackSessions[$fallbackKey]=$sessions[$providerOrder];
+            }
+            unset($data,$local);
+        }
+        foreach(array_chunk($fallbackRequests,GV_ADDON_BATCH_SIZE,true) as $wave)foreach(gv_stream_batch($wave,GV_STREAM_TIMEOUT,$diagnose,$fallbackSessions) as [$requestKey,$data,$error]){
+            [$name,$providerOrder,$kind,$videoId]=$fallbackProviders[$requestKey];
+            $diagnostic=$name.' ('.strtoupper($kind).' fallback)';
+            if($diagnose)$diagnostic.=' GET /stream/'.$addonType.'/'.$videoId.'.json';
+            if($error!==null){
+                if($diagnose&&str_starts_with($error,'Provider returned HTTP 400.')&&!empty($configHints[$providerOrder]))$error.=' This add-on supports configuration; check that its provider-issued configured manifest URL is saved.';
+                $warnings[]=$diagnostic.': '.$error;continue;
+            }
+            [$local,$summary]=gv_candidates_from_stream_response($data,$name,$diagnostic,$providerOrder,$quality);
+            $warnings[]=$summary;
+            foreach(array_slice($local,0,80) as $candidate)$candidates[]=$candidate;
+            if($local)$preferences[$providerOrder]=$kind;
+            unset($data,$local);
+        }
+    }
+    foreach($preferences as $index=>$kind){
+        if($nativeAddon)continue;
+        $current=$infos[$index]??[];
+        if(!is_array($current))$current=[];
+        $preferred=is_array($current['preferredStreamId']??null)?$current['preferredStreamId']:[];
+        if(($preferred[$addonType]??'')===$kind)continue;
+        $preferred[$addonType]=$kind;$current['preferredStreamId']=$preferred;$infos[$index]=$current;
+        try{gv_store_catalog_info($db,(int)$rows[$index]['id'],$current);}catch(Throwable $e){/* Playback does not depend on learning the preferred ID. */}
+    }
+    $providerCookies=[];
+    foreach($sessions as $index=>$share){
+        if(!$out)$providerCookies[$index]=gv_media_shared_cookies($share);
+        if(is_object($share)||is_resource($share))curl_share_close($share);
+    }
+    if($out)return [$out,$warnings];
+    usort($candidates,static fn($a,$b)=>gv_stream_order($a,$b,$quality));
+    foreach($candidates as $candidate){
+        $digest=hash('sha256',$candidate['url']);if(isset($seen[$digest]))continue;
+        try{gv_public_ip($candidate['host']);}catch(GvError $e){$warnings[]=$candidate['provider'].': Media host validation failed: '.$e->getMessage();continue;}
+        $seen[$digest]=true;$candidate['playbackUrl']=$candidate['url'];$candidate['directAllowed']=empty($candidate['proxyHeaders']['present'])&&empty($providerCookies[$candidate['providerOrder']]??[]);
+        if(gv_media_gateway_needed($candidate)){
+            try{
+                $ticket=gv_media_ticket($candidate['url'],$candidate['mime']??'',$candidate['proxyHeaders']??['request'=>[],'response'=>[]],$providerCookies[$candidate['providerOrder']]??[],time()+28800,$key);
+                $candidate['playbackUrl']=gv_media_url($ticket);
+            }catch(Throwable $e){/* Keep the original direct URL as a last-resort browser attempt. */}
+        }
+        $candidate['externalUrl']='';$candidate['externalError']='';
+        try{
+            $externalTicket=gv_media_ticket($candidate['url'],$candidate['mime']??'',$candidate['proxyHeaders']??[], $providerCookies[$candidate['providerOrder']]??[],time()+14400,$key,true,$mediaTitle);
+            $candidate['externalUrl']=gv_media_url($externalTicket,true,$mediaTitle);
+        }catch(Throwable $e){$candidate['externalError']=$e instanceof GvError?$e->getMessage():'Unable to create protected playback ticket.';}
+        unset($candidate['host'],$candidate['proxyHeaders']);
+        $out[]=$candidate;if(count($out)>=80)break;
+    }
+    return [$out,$warnings];
+}
+
+function gv_index_item(PDO $db,array $target,string $title,string $group,string $poster=''): void {
+    try {
+        $json=json_encode($target,JSON_THROW_ON_ERROR|JSON_INVALID_UTF8_SUBSTITUTE);
+        $db->prepare('INSERT INTO vod_export_index VALUES(?,?,?,?,?,?,?) ON CONFLICT(identity) DO UPDATE SET title=excluded.title,category=excluded.category,poster=excluded.poster,updated=excluded.updated')->execute([hash('sha256',$json),$json,$title,$group,$poster,(int)($target['addon']??0),time()]);
+    } catch(Throwable $e) { error_log('[GameChanger] VOD index write failed'); }
+}
+function gv_index_tmdb_safe(PDO $db,string $path,array $data): void {
+    try { gv_index_tmdb($db,$path,$data); }
+    catch(Throwable $e) { gv_catalog_diagnostic($db,$e,0,'tmdb-index:'.$path); }
+}
+function gv_index_tmdb(PDO $db,string $path,array $data): void {
+    if(preg_match('~^/tv/(\d+)/season/(\d+)$~D',$path,$m)){
+        $id=(int)$m[1];$sn=(int)$m[2];$name=gv_get($db,'vod_series_title_'.$id,'Series '.$id);
+        foreach($data['episodes']??[] as $ep)if(is_array($ep)&&!empty($ep['episode_number']))gv_index_item($db,['type'=>'tv','id'=>$id,'season'=>$sn,'episode'=>(int)$ep['episode_number']],$name.sprintf(' - S%02dE%02d',$sn,$ep['episode_number']).' - '.($ep['name']??''),'Series',gv_image($ep['still_path']??''));
+        return;
+    }
+    $items=$data['results']??[$data];
+    foreach($items as $item){
+        if(!is_array($item)||empty($item['id'])||!empty($item['adult']))continue;
+        $type=$item['media_type']??(isset($item['first_air_date'])?'tv':(isset($item['release_date'])?'movie':''));
+        if($type==='movie')gv_index_item($db,['type'=>'movie','id'=>(int)$item['id']],gv_title($item),'Movies',gv_image($item['poster_path']??''));
+        elseif($type==='tv')try{gv_set($db,'vod_series_title_'.(int)$item['id'],gv_title($item));}catch(Throwable $e){}
+    }
+}
+function gv_index_native(PDO $db,int $aid,string $type,string $id,array $meta,string $title,string $group,string $poster): void {
+    if(!empty($meta['adult'])||!empty($meta['isAdult']))return;
+    $videos=$meta['videos']??[];
+    if(!$videos&&$type!=='series'&&$type!=='tv')gv_index_item($db,['addon'=>$aid,'type'=>$type,'id'=>$id],$title,$group,$poster);
+    foreach($videos as $v)if(is_array($v)&&!empty($v['id'])&&empty($v['adult'])&&empty($v['isAdult']))gv_index_item($db,['addon'=>$aid,'type'=>$type,'id'=>$v['id']],$title.' - '.($v['title']??$v['name']??$v['id']),$group,$poster);
+}
+function gv_export_m3u(PDO $db,string $key): never {
+    session_write_close();
+    $clean=static fn($v)=>str_replace(["\r","\n",'"'],[' ',' ',"'"],$v);
+    $last='';
+    header('Content-Type: audio/x-mpegurl; charset=utf-8');
+    header('Content-Disposition: attachment; filename="Complete-VOD.m3u"');
+    echo "#EXTM3U\n";
+    do {
+        $q=$db->prepare('SELECT i.* FROM vod_export_index i WHERE i.identity>? AND (i.addon_id=0 OR EXISTS (SELECT 1 FROM addons a WHERE a.id=i.addon_id AND a.enabled=1)) ORDER BY i.identity LIMIT 250');
+        $q->execute([$last]);$rows=$q->fetchAll();$q->closeCursor();
+        foreach($rows as $row){
+            $last=$row['identity'];
+            $target=json_decode($row['target'],true,512,JSON_THROW_ON_ERROR);$target['title']=$row['title'];
+            $ticket=gv_b64url_encode(gv_seal(json_encode($target,JSON_THROW_ON_ERROR|JSON_INVALID_UTF8_SUBSTITUTE),$key));
+            $url=gv_media_url($ticket,true,$row['title'],'vod');
+            echo '#EXTINF:-1 tvg-name="'.$clean($row['title']).'" tvg-logo="'.$clean($row['poster']).'" group-title="'.$clean($row['category']).'",'.$clean($row['title'])."\n#EXTVLCOPT:meta-title=".$clean($row['title'])."\n".$url."\n";
+        }
+    } while(count($rows)===250&&!connection_aborted());
+    exit;
+}
+function gv_export_resolve(PDO $db,string $key): never {
+    try{
+        $raw=gv_b64url_decode(gv_scalar($_GET['vod']??'',8000));if($raw===false)throw new GvError('Invalid playlist link.');
+        $t=json_decode(gv_open($raw,$key),true,512,JSON_THROW_ON_ERROR);
+        if(!is_array($t))throw new GvError('Invalid playlist link.');
+        if(!empty($t['addon'])){[$streams]=gv_streams($db,$key,'movie','',0,1,1,false,(int)$t['addon'],$t['type'],$t['id'],(string)($t['title']??''));}
+        else{$type=$t['type'];if(!in_array($type,['movie','tv'],true))throw new GvError('Invalid media type.');$id=(int)$t['id'];$d=gv_tmdb($db,$key,'/'.$type.'/'.$id,['append_to_response'=>'external_ids']);if(!empty($d['adult']))throw new GvError('Unavailable title.');$imdb=gv_imdb($db,$key,$type,$id,$d);[$streams]=gv_streams($db,$key,$type,$imdb,$id,(int)($t['season']??1),(int)($t['episode']??1),false,0,'','',(string)($t['title']??gv_title($d)));}
+        foreach($streams as $s)if(!empty($s['externalUrl'])){parse_str(parse_url($s['externalUrl'],PHP_URL_QUERY),$q);$_GET['ticket']=$q['ticket'];gv_media_serve($key);}
+        gv_media_fail(404,'No compatible stream currently available.');
+    }catch(Throwable $e){gv_media_fail(502,'Playlist media resolution failed.');}
+}
+
+// App startup.
+umask(0077);
+$nonce=base64_encode(random_bytes(18));
+header('Content-Type: text/html; charset=utf-8');
+header('Cache-Control: no-store, private');
+header('X-Content-Type-Options: nosniff');
+$playerOnly=gv_player_only();
+header('X-Frame-Options: '.($playerOnly?'SAMEORIGIN':'DENY'));
+header('Referrer-Policy: no-referrer');
+header('Permissions-Policy: camera=(), microphone=(), geolocation=()');
+// Only the playback page needs cross-origin manifest/segment fetches and MediaSource blobs.
+$watchCsp=!defined('GV_ADMIN_ENTRY')&&($_GET['view']??'')==='watch';
+$mediaCsp=$watchCsp?'https: blob:':'https:';
+$connectCsp=$watchCsp?"'self' https:":"'self'";
+$workerCsp=$watchCsp?'blob:':"'none'";
+$frameCsp=$playerOnly?"'self'":"'none'";
+$frameSources=$watchCsp?"https://*.google.com https://*.gstatic.com":"'none'";
+$imageCsp=(!defined('GV_ADMIN_ENTRY')&&($_GET['view']??'catalog')==='catalog'&&!isset($_GET['type'])&&empty($_GET['q']))||!defined('GV_ADMIN_ENTRY')&&in_array(($_GET['view']??''),['addon_catalog','catalogs','addon_title'],true)||(!defined('GV_ADMIN_ENTRY')&&$watchCsp&&!empty($_GET['addon']))?"'self' https:":"'self' https://image.tmdb.org";
+header("Content-Security-Policy: default-src 'self'; script-src 'nonce-$nonce'".($watchCsp?" https://www.gstatic.com https://*.google.com":"")."; style-src 'nonce-$nonce'; img-src $imageCsp; media-src $mediaCsp; connect-src $connectCsp; worker-src $workerCsp; base-uri 'none'; form-action 'self'; frame-src $frameSources; frame-ancestors $frameCsp; object-src 'none'");
+try{
+    if(PHP_VERSION_ID<80100||!extension_loaded('pdo_sqlite')||!extension_loaded('curl')||!extension_loaded('openssl'))throw new GvError('This application requires PHP 8.1+, PDO_SQLite, cURL and OpenSSL.');
+    if(!defined('GV_STREAM_ENTRY')){
+    ini_set('session.use_strict_mode','1');
+    ini_set('session.use_only_cookies','1');
+    session_name('GCVOD'.substr(hash('sha256',__FILE__),0,12));
+    session_set_cookie_params(['lifetime'=>0,'path'=>'/','secure'=>gv_https(),'httponly'=>true,'samesite'=>'Lax']);
+    if(!session_start())throw new GvError('PHP sessions are unavailable.');
+    $_SESSION['gv_csrf']??=bin2hex(random_bytes(32));
+    }
+    [$dir,$dbPath,$keyPath]=gv_storage();
+    $db=gv_db($dbPath);
+    $key=base64_decode(gv_private_file($keyPath,static fn()=>base64_encode(random_bytes(32))),true);
+    if($key===false||strlen($key)!==32)throw new GvError('Private key is invalid. Restore the original key file.');
+    $installed=gv_get($db,'admin_hash')!=='';
+    $setupToken=$installed?null:gv_setup_token();
+    $admin=defined('GV_STREAM_ENTRY')?false:gv_admin($db);
+}catch(Throwable $e){
+    http_response_code(503);
+    echo '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Setup required</title><h1>VOD Studio</h1><p>'.gv_e($e instanceof GvError?$e->getMessage():'Private database or PHP session could not be initialized. Check server permissions and extensions.').'</p></html>';exit;
+}
+
+if(!defined('GV_ADMIN_ENTRY')&&(defined('GV_STREAM_ENTRY')||($_GET['view']??'')==='media')){
+    if(!$installed)gv_media_fail(503,'Complete first-run setup before using the media gateway.');
+    if(defined('GV_STREAM_ENTRY')){
+        unset($_GET['download']);
+        if(isset($_GET['vod']))gv_export_resolve($db,$key);
+        try{$externalPayload=gv_media_ticket_open(gv_scalar($_GET['ticket']??'',8000),$key);if(($externalPayload['x']??false)!==true)throw new GvError('External ticket required.');}catch(Throwable $e){gv_media_fail(403,'Invalid or expired external playback ticket.');}
+    }
+    gv_media_serve($key);
+}
+
+if(($_SERVER['REQUEST_METHOD']??'GET')==='POST'){
+    try{
+        gv_secure_admin();gv_check_csrf();
+        $action=gv_scalar($_POST['action']??'',40);
+        if($action==='setup'){
+            if(!defined('GV_ADMIN_ENTRY'))throw new GvError('Open /admin/ to complete setup.');
+            if($installed)throw new GvError('Administrator setup is already complete.');
+            gv_rate($db,'setup',8,900);
+            if($setupToken!==null){
+                $provided=$_POST['setup_token']??null;
+                if(!is_string($provided)||!hash_equals($setupToken,trim($provided)))throw new GvError('Incorrect setup token.');
+            }
+            $pw=gv_password($_POST['password']??null);
+            if($pw!==($_POST['confirm_password']??null))throw new GvError('Passwords do not match.');
+            $hash=password_hash($pw,PASSWORD_DEFAULT);
+            $s=$db->prepare('INSERT OR IGNORE INTO settings(k,v) VALUES(?,?)');$s->execute(['admin_hash',$hash]);
+            if($s->rowCount()!==1)throw new GvError('Setup is already complete.');
+            @unlink($dir.'/setup-token.txt');gv_signin($hash);gv_flash('Setup complete. Add your TMDB credentials and approved add-ons.');gv_redirect(['view'=>'admin']);
+        }
+        if(!$installed)throw new GvError('Complete first-run setup.');
+        if($action==='login'){
+            gv_rate($db,'login',8,900);
+            $pw=$_POST['password']??'';$hash=gv_get($db,'admin_hash');
+            if(!is_string($pw)||strlen($pw)>1024||!password_verify($pw,$hash))throw new GvError('Incorrect password.');
+            gv_signin($hash);gv_redirect(['view'=>'admin']);
+        }
+        if($action==='logout'){
+            unset($_SESSION['gv_auth'],$_SESSION['gv_seen']);session_regenerate_id(true);$_SESSION['gv_csrf']=bin2hex(random_bytes(32));gv_redirect();
+        }
+        if(!$admin)throw new GvError('Administrator sign-in required.');
+        if($action==='export_m3u')gv_export_m3u($db,$key);
+        if($action==='settings'){
+            $branding=gv_scalar($_POST['site_name']??'',80);if($branding==='')throw new GvError('Enter a site name.');
+            $language=gv_scalar($_POST['language']??'',12);if(!preg_match('/^[a-z]{2,3}(?:-[A-Z]{2})?$/D',$language))throw new GvError('Use a TMDB language such as en-US.');
+            $quality=gv_scalar($_POST['quality']??'',5);if(!in_array($quality,['auto','720','1080','2160'],true))throw new GvError('Invalid quality preference.');
+            if(($_POST['distribution_rights']??'')!=='1')throw new GvError('Confirm that your sources authorize playback for public viewers.');
+            $token=gv_scalar($_POST['tmdb_key']??'',2048);
+            if($token===''&&($_POST['tmdb_key']??'')!=='')throw new GvError('Invalid TMDB credential input.');
+            if($token!==''){
+                $query=[];$headers=gv_tmdb_auth($token,$query);
+                gv_http_json(GV_TMDB.'/configuration'.($query?'?'.http_build_query($query,'','&',PHP_QUERY_RFC3986):''),$headers);
+            }
+            $db->beginTransaction();
+            try{
+                gv_set($db,'site_name',$branding);gv_set($db,'language',$language);gv_set($db,'quality',$quality);gv_set($db,'public_playback','1');
+                if($token!=='')gv_set($db,'tmdb_key',gv_seal($token,$key));
+                if(($_POST['clear_tmdb']??'')==='1')gv_set($db,'tmdb_key','');
+                $db->commit();
+            }catch(Throwable $e){if($db->inTransaction())$db->rollBack();throw $e;}
+            gv_flash('Settings saved.');
+        }elseif($action==='addon_save'){
+            $id=gv_int($_POST['addon_id']??0,0,2147483647,0);$existing=null;
+            if($id){
+                $s=$db->prepare('SELECT * FROM addons WHERE id=?');$s->execute([$id]);$existing=$s->fetch();
+                if(!$existing)throw new GvError('Add-on no longer exists.');
+            }
+            if(($_POST['rights']??'')!=='1')throw new GvError('Confirm that the add-on is authorized for use in this player.');
+            $manifest=gv_scalar($_POST['manifest']??'',null);
+            if($manifest===''&&($_POST['manifest']??'')!=='')throw new GvError('Invalid manifest URL input.');
+            if($manifest===''&&!$existing)throw new GvError('Enter an add-on manifest URL.');
+            // An unchanged existing manifest remains encrypted and need not be fetched again.
+            if($manifest!==''&&$existing){try{if(hash_equals(gv_open($existing['manifest_enc'],$key),$manifest))$manifest='';}catch(GvError $e){/* A replacement may repair an unreadable credential. */}}
+            if($manifest!==''){
+                $manifest=gv_manifest_url($manifest);
+                $data=gv_http_json($manifest,[],30,null);
+                $types=gv_manifest_types($data);
+                $enc=gv_seal($manifest,$key);$defaultName=gv_text($data['name']??'Authorized add-on',120);
+            }else{
+                $types=json_decode($existing['types'],true);$enc=$existing['manifest_enc'];$defaultName=$existing['name'];
+            }
+            $name=gv_scalar($_POST['name']??'',120)?:$defaultName;
+            $enabled=($_POST['enabled']??'')==='1'?1:0;$order=gv_int($_POST['sort_order']??0,0,9999,0);
+            $values=[$name,$enc,json_encode($types,JSON_THROW_ON_ERROR),($existing['hosts']??'[]'),$enabled,$order];
+            $db->beginTransaction();
+            try{
+                if($id)$db->prepare('UPDATE addons SET name=?,manifest_enc=?,types=?,hosts=?,enabled=?,sort_order=? WHERE id=?')->execute([...$values,$id]);
+                else{$db->prepare('INSERT INTO addons(name,manifest_enc,types,hosts,enabled,sort_order,created_at) VALUES(?,?,?,?,?,?,?)')->execute([...$values,time()]);$id=(int)$db->lastInsertId();}
+                $db->prepare('UPDATE addons SET menu_name=? WHERE id=?')->execute([gv_scalar($_POST['menu_name']??'',60),$id]);
+                if($manifest!=='')gv_store_catalog_info($db,$id,gv_manifest_catalog_info($data));
+                $db->commit();
+            }catch(Throwable $e){if($db->inTransaction())$db->rollBack();throw $e;}
+            gv_flash('Add-on saved.');
+        }elseif($action==='addon_delete'){
+            if(($_POST['confirm_delete']??'')!=='1')throw new GvError('Confirm add-on removal.');
+            $id=gv_int($_POST['addon_id']??0,1,2147483647,0);if(!$id)throw new GvError('Invalid add-on.');
+            $db->prepare('DELETE FROM addons WHERE id=?')->execute([$id]);gv_flash('Add-on removed.');
+        }elseif($action==='password'){
+            $old=$_POST['old_password']??null;
+            if(!is_string($old)||!password_verify($old,gv_get($db,'admin_hash')))throw new GvError('Current password is incorrect.');
+            $pw=gv_password($_POST['password']??null);
+            if($pw!==($_POST['confirm_password']??null))throw new GvError('Passwords do not match.');
+            $hash=password_hash($pw,PASSWORD_DEFAULT);gv_set($db,'admin_hash',$hash);gv_signin($hash);gv_flash('Administrator password changed.');
+        }else throw new GvError('Unknown action.');
+    }catch(Throwable $e){gv_flash($e instanceof GvError?$e->getMessage():'Unable to complete the operation. Check server permissions and PHP error logs.',true);}
+    gv_redirect(['view'=>'admin']);
+}
+
+$view=defined('GV_ADMIN_ENTRY')?'admin':gv_scalar($_GET['view']??'catalog',30);
+if(!in_array($view,['catalog','title','watch','admin','list','catalogs','addon_catalog','addon_title'],true))$view='catalog';
+if(!defined('GV_ADMIN_ENTRY')&&$view==='admin'){
+    $edit=gv_int($_GET['edit']??0,1,2147483647,0);$target=['view'=>'admin'];if($edit)$target['edit']=$edit;gv_redirect($target);
+}
+if(!$installed&&!defined('GV_ADMIN_ENTRY')){
+    http_response_code(503);
+    echo '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Setup pending</title><h1>Site setup pending</h1><p>The administrator has not completed setup yet.</p></html>';
+    exit;
+}
+// Supplemental rows load after the initial page. Only public catalog metadata is returned.
+if($installed&&!defined('GV_ADMIN_ENTRY')&&($_GET['view']??'')==='home_feed'){
+    if(session_status()===PHP_SESSION_ACTIVE)session_write_close();
+    header('Content-Type: application/json; charset=utf-8');
+    $result=[];
+    try{
+        gv_rate($db,'home-feed',120,60);
+        $kind=gv_scalar($_GET['feed']??'');
+        if($kind==='feature'){
+            $mid=gv_int($_GET['id']??0,1,2147483647,0);
+            if(!$mid)throw new GvError('Missing title.');
+            $lang=substr(gv_get($db,'language','en-US'),0,2);
+            $feature=gv_tmdb($db,$key,'/movie/'.$mid,['append_to_response'=>'images','include_image_language'=>$lang.',en,null'],86400);
+            if(empty($feature['adult'])){
+                $result=['minutes'=>(int)($feature['runtime']??0)];
+                foreach($feature['images']['logos']??[] as $logo){
+                    $img=gv_image($logo['file_path']??'','w500');
+                    if($img!==''&&($logo['aspect_ratio']??0)>1.35){$result['logo']=$img;break;}
+                }
+            }
+        }elseif($kind==='trending'){
+            $feed=gv_tmdb($db,$key,'/trending/all/week',['page'=>1],3600);
+            foreach($feed['results']??[] as $entry){
+                $media=$entry['media_type']??'';
+                if(!empty($entry['adult'])||!in_array($media,['movie','tv'],true)||empty($entry['id']))continue;
+                $result[]=['title'=>gv_title($entry),'year'=>gv_year($entry),'image'=>gv_image($entry['poster_path']??null),'url'=>gv_url(['view'=>'title','type'=>$media,'id'=>(int)$entry['id']]),'summary'=>gv_text($entry['overview']??'',350)];
+            }
+        }
+    }catch(Throwable $e){$result=[];}
+    echo json_encode($result,JSON_INVALID_UTF8_SUBSTITUTE|JSON_UNESCAPED_SLASHES);exit;
+}
+if(!$installed)$view='admin';
+$site=gv_get($db,'site_name','GameChanger OTT');
+if(in_array(strtolower(trim($site)),['vod studio','gamechanger vod studio','gamechanger ott'],true))$site='GameChanger OTT';
+$type=($_GET['type']??'')==='tv'?'tv':'movie';
+$id=gv_int($_GET['id']??0,1,2147483647,0);
+$page=gv_int($_GET['page']??1,1,500,1);
+$q=gv_scalar($_GET['q']??'',140);
+$season=gv_int($_GET['season']??1,0,999,1);
+$episode=gv_int($_GET['episode']??1,1,9999,1);
+$isHome=$view==='catalog'&&$q===''&&!isset($_GET['type'])&&$page===1;
+$multiSearch=$view==='catalog'&&$q!==''&&!isset($_GET['type']);
+$error='';$details=[];$catalog=[];$homeSeries=[];$homeSeriesError='';$recommendations=[];$recommendationHeading='Recommended';$seasons=[];$episodes=[];$streams=[];$warnings=[];$selectedEpisode=[];$totalPages=1;$configured=gv_get($db,'tmdb_key')!=='';
+// Windows PHP counts blocking network time toward max_execution_time.
+if($view==='watch'&&function_exists('set_time_limit'))@set_time_limit(110);
+$catalogGroups=[];$selectedCatalog=null;$catalogTiles=[];$catalogFilter=[];$catalogMissing=false;$catalogCanSkip=false;$catalogCount=0;
+$catalogAddonId=gv_int($_GET['addon']??0,0,2147483647,0);
+$catalogKey=gv_scalar($_GET['catalog']??'',32);
+$catalogSkip=gv_int($_GET['skip']??0,0,50000,0);
+$catalogStep=gv_int($_GET['step']??100,1,1000,100);
+$catalogKind=gv_scalar($_GET['kind']??'',20);
+if(!in_array($catalogKind,['movie','series'],true))$catalogKind='';
+$addonQuery=gv_scalar($_GET['addon_q']??'',140);$addonResults=[];$addonErrors=[];
+$catalogSearch=gv_scalar($_GET['catalog_search']??'',140);
+$nativeType=gv_scalar($_GET['native_type']??($_GET['type']??''),64);
+if(!isset($_GET['native_type'])&&$nativeType==='tv')$nativeType='series';
+$nativeMetaId=gv_scalar($_GET['meta']??'',512);
+$nativeVideo=gv_scalar($_GET['video']??'',512);
+$nativeRoute=$catalogAddonId>0&&in_array($view,['addon_title','watch'],true);
+$nativeExtra=is_array($_GET['extra']??null)?$_GET['extra']:[];unset($nativeExtra['skip']);
+$nativeTarget=gv_native_target($catalogAddonId,$nativeType,$nativeMetaId,$catalogKey,$nativeExtra);
+$nativeBack=['view'=>'catalogs','addon'=>$catalogAddonId];$nativeRecommendations=[];
+$nativeVideos=[];
+if($nativeRoute){
+    try{
+        gv_rate($db,'browse',120,60);
+        if(!preg_match('/^[A-Za-z0-9_-]{1,64}$/D',$nativeType)||$nativeMetaId===''||in_array($nativeMetaId,['.','..'],true))throw new GvError('Invalid add-on content identifier.');
+        $meta=gv_native_meta($db,$key,$catalogAddonId,$nativeType,$nativeMetaId);
+        $details=['title'=>gv_text($meta['name']??$meta['title']??$nativeMetaId,220),'overview'=>gv_text($meta['description']??'',1200)];
+        foreach(is_array($meta['videos']??null)?$meta['videos']:[] as $video){
+            if(!is_array($video)||!empty($video['adult'])||!empty($video['isAdult']))continue;
+            $vid=gv_scalar($video['id']??'',512);if($vid===''||in_array($vid,['.','..'],true))continue;
+            $nativeVideos[$vid]=gv_text($video['title']??$video['name']??$vid,220);
+        }
+        if($view==='addon_title'&&count($nativeVideos)<=1){header('Location: '.gv_url(array_replace($nativeTarget,['view'=>'watch'])));exit;}
+        if((!$playerOnly||gv_title($details)===$nativeMetaId||gv_title($details)==='')&&$catalogKey!==''){
+            try{
+                $group=gv_catalog_selected(gv_catalog_groups($db,$key,false),$catalogAddonId,$catalogKey);
+                if($group&&$group[1]['type']===$nativeType){
+                    [$a,$d]=$group;[$filters,$missing]=gv_catalog_extras($d,$nativeExtra,0);
+                    $nativeBack=['view'=>'addon_catalog','addon'=>$catalogAddonId,'catalog'=>$catalogKey,'extra'=>$filters];
+                    if(!$missing){$result=gv_catalog_items($db,$key,$a,$d,$filters);foreach($result['tiles'] as $tile){if($tile['id']===$nativeMetaId){if(gv_title($details)===$nativeMetaId||gv_title($details)==='')$details['title']=$tile['title'];}elseif(count($nativeRecommendations)<18)$nativeRecommendations[]=$tile;}}
+                }
+            }catch(Throwable $e){}
+        }
+        if($view==='watch'){
+            if(!gv_https()&&!gv_local())throw new GvError('Open this site using HTTPS for playback.');
+            gv_rate($db,'play',12,60);
+            if($nativeVideo!==''&&!isset($nativeVideos[$nativeVideo]))throw new GvError('Video not found in add-on metadata.');
+            $playId=$nativeVideo!==''?$nativeVideo:($nativeVideos?(string)array_key_first($nativeVideos):$nativeMetaId);
+            $mediaTitle=gv_title($details);$episodeTitle=$nativeVideos[$playId]??'';if($episodeTitle!==''&&$episodeTitle!==$playId&&$episodeTitle!==$mediaTitle)$mediaTitle.=' - '.$episodeTitle;
+            [$streams,$warnings]=gv_streams($db,$key,$type,'',0,1,1,$admin,$catalogAddonId,$nativeType,$playId,$mediaTitle,gv_android_bot());
+            if(!$admin)$warnings=[];
+        }
+    }catch(Throwable $e){$ref=gv_catalog_diagnostic($db,$e,(int)$catalogAddonId,'native-playback:'.$catalogKey);$error=($e instanceof GvError?$e->getMessage():'The add-on playback source is temporarily unavailable.').' Error reference: '.$ref;}
+}
+
+if(!$nativeRoute&&in_array($view,['catalogs','addon_catalog','addon_title'],true)){
+    if(function_exists('set_time_limit'))@set_time_limit(100);
+    try{
+        gv_rate($db,'browse',120,60);
+        $catalogGroups=gv_catalog_groups($db,$key,true);
+        if($view==='catalogs'&&$catalogAddonId){
+            if(!isset($catalogGroups[$catalogAddonId]))throw new GvError('Add-on unavailable.');
+            $catalogGroups=[$catalogAddonId=>$catalogGroups[$catalogAddonId]];
+            if($addonQuery!==''){
+                $group=$catalogGroups[$catalogAddonId];
+                foreach(array_slice($group['info']['catalogs']??[],0,12) as $cat){
+                    if(!in_array('search',array_column($cat['extras'],'name'),true))continue;
+                    [$filters,$missing]=gv_catalog_extras($cat,['search'=>$addonQuery],0);
+                    if($missing)continue;
+                    try{$result=gv_catalog_items($db,$key,$group['addon'],$cat,$filters);$addonResults[]=[$cat,$result['tiles']];}catch(Throwable $e){gv_catalog_diagnostic($db,$e,(int)$catalogAddonId,(string)($cat['key']??''));$addonErrors[]=$cat['name'];}
+                }
+            }
+        }
+        if($view==='addon_catalog'){
+            $selectedCatalog=gv_catalog_selected($catalogGroups,$catalogAddonId,$catalogKey);
+            if(!$selectedCatalog)throw new GvError('This catalog is not available or its add-on is disabled.');
+            [$catalogAddon,$descriptor]=$selectedCatalog;
+            $requested=is_array($_GET['extra']??null)?$_GET['extra']:[];
+            [$catalogFilter,$catalogMissing,$catalogCanSkip]=gv_catalog_extras($descriptor,$requested,$catalogSkip);
+            if(!$catalogMissing){
+                $result=gv_catalog_items($db,$key,$catalogAddon,$descriptor,$catalogFilter);
+                $catalogTiles=$result['tiles'];$catalogCount=(int)$result['count'];
+            }
+        }
+    }catch(Throwable $e){
+        $ref=gv_catalog_diagnostic($db,$e,(int)$catalogAddonId,(string)$catalogKey);
+        $error=$e instanceof GvError?$e->getMessage():'The add-on catalog is temporarily unavailable. Error reference: '.$ref;
+    }
+}
+if(!$nativeRoute&&$view!=='admin'&&$view!=='list'&&!in_array($view,['catalogs','addon_catalog','addon_title'],true)){
+    try{
+        gv_rate($db,'browse',120,60);
+        if(!$configured)throw new GvError('The catalog is not configured yet. Add a TMDB credential in Admin.');
+        if($view==='catalog'){
+            $path=$q!==''?'/search/'.($multiSearch?'multi':$type):'/'.$type.'/popular';
+            $params=['page'=>$page];if($q!=='')$params+=['query'=>$q,'include_adult'=>'false'];
+            $res=gv_tmdb($db,$key,$path,$params,900);
+            $results=is_array($res['results']??null)?$res['results']:[];
+            if($multiSearch){
+                $seenCatalog=[];
+                foreach($results as $item){
+                    if(!is_array($item)||!empty($item['adult']))continue;
+                    $media=$item['media_type']??'';
+                    $entries=$media==='person'&&is_array($item['known_for']??null)?$item['known_for']:[$item];
+                    foreach($entries as $entry){
+                        if(!is_array($entry)||!empty($entry['adult'])||!is_numeric($entry['id']??null)||!in_array($entry['media_type']??'',['movie','tv'],true))continue;
+                        $k=$entry['media_type'].':'.$entry['id'];if(isset($seenCatalog[$k]))continue;
+                        $seenCatalog[$k]=true;$catalog[]=$entry;
+                    }
+                }
+            }else{
+                $catalog=array_values(array_filter($results,static fn($i)=>is_array($i)&&empty($i['adult'])&&is_numeric($i['id']??null)));
+            }
+            $totalPages=max(1,min(500,(int)($res['total_pages']??1)));
+            if($isHome){
+                try{
+                    $seriesResult=gv_tmdb($db,$key,'/tv/popular',['page'=>1],1800);
+                    $homeSeries=array_values(array_filter(is_array($seriesResult['results']??null)?$seriesResult['results']:[],static fn($i)=>is_array($i)&&empty($i['adult'])&&is_numeric($i['id']??null)));
+                }catch(Throwable $e){$homeSeriesError='Popular series are temporarily unavailable.';}
+            }
+        }else{
+            if(!$id)throw new GvError('Title not found.');
+            if($view==='watch'&&!gv_https()&&!gv_local())throw new GvError('Open this site using HTTPS for playback.');
+            $details=gv_tmdb($db,$key,'/'.$type.'/'.$id,['append_to_response'=>'external_ids'],3600);
+            if(!empty($details['adult']))throw new GvError('This catalog does not support adult-only titles.');
+            if($type==='tv'){
+                $seasons=array_values(array_filter(is_array($details['seasons']??null)?$details['seasons']:[],static fn($s)=>is_array($s)&&isset($s['season_number'])&&(int)$s['season_number']>=0&&$s['season_number']<=999));
+                $valid=array_map(static fn($s)=>(int)$s['season_number'],$seasons);
+                if(!$valid)throw new GvError('No seasons are available.');
+                if(!in_array($season,$valid,true)){
+                    if($view==='watch')throw new GvError('Season not found.');
+                    $season=in_array(1,$valid,true)?1:$valid[0];
+                }
+                $sData=gv_tmdb($db,$key,'/tv/'.$id.'/season/'.$season,[],3600);
+                $episodes=is_array($sData['episodes']??null)?$sData['episodes']:[];
+                foreach($episodes as $ep)if(is_array($ep)&&(int)($ep['episode_number']??0)===$episode){$selectedEpisode=$ep;break;}
+                if($view==='watch'&&!$selectedEpisode)throw new GvError('Episode not found.');
+                if($view==='title'&&!$selectedEpisode){
+                    foreach($episodes as $ep)if(is_array($ep)&&(int)($ep['episode_number']??0)>0){$selectedEpisode=$ep;$episode=(int)$ep['episode_number'];break;}
+                }
+            }
+            if($view==='watch'){
+                gv_rate($db,'play',12,60);
+                try{$imdb=gv_imdb($db,$key,$type,$id,$details);}catch(GvError $e){$imdb='';}
+                $mediaTitle=gv_title($details).($type==='tv'?sprintf(' - S%02dE%02d',$season,$episode).(!empty($selectedEpisode['name'])?' - '.$selectedEpisode['name']:''):'');
+                [$streams,$warnings]=gv_streams($db,$key,$type,$imdb,$id,$season,$episode,$admin,0,'','',$mediaTitle,gv_android_bot());
+                if(!$admin)$warnings=[];
+            }
+        }
+    }catch(Throwable $e){$ref=gv_catalog_diagnostic($db,$e,0,'tmdb:'.$view.':'.$type.':'.$id.':'.$season.':'.$episode);$error=($e instanceof GvError?$e->getMessage():'The catalog or playback source is temporarily unavailable.').' Error reference: '.$ref;}
+}
+// Recommendations are only fetched for the ordinary Watch page; standalone playback stays lean.
+if($view==='watch'&&!$playerOnly&&$details&&!empty($details['id'])&&empty($details['adult'])){
+    $collectRecommendations=static function(array $response) use($id,$type):array{
+        $result=[];$seen=[$id=>true];
+        foreach(is_array($response['results']??null)?$response['results']:[] as $entry){
+            if(!is_array($entry)||!empty($entry['adult']))continue;
+            if(isset($entry['media_type'])&&$entry['media_type']!==$type)continue;
+            $entryId=gv_int($entry['id']??0,1,2147483647,0);
+            if(!$entryId||isset($seen[$entryId]))continue;
+            $seen[$entryId]=true;$entry['id']=$entryId;$result[]=$entry;
+            if(count($result)>=10)break;
+        }
+        return $result;
+    };
+    try{$recommendations=$collectRecommendations(gv_tmdb($db,$key,'/'.$type.'/'.$id.'/recommendations',['page'=>1],3600));}catch(Throwable $e){}
+    if(!$recommendations){
+        $recommendationHeading=$type==='tv'?'More series':'More movies';
+        try{$recommendations=$collectRecommendations(gv_tmdb($db,$key,'/'.$type.'/popular',['page'=>1],1800));}catch(Throwable $e){}
+    }
+}
+$flash=$_SESSION['gv_flash']??null;unset($_SESSION['gv_flash']);
+$homeEnabled=$isHome?$db->query('SELECT id FROM addons WHERE enabled=1')->fetchAll(PDO::FETCH_COLUMN):[];
+$menuAddons=$db->query("SELECT id,menu_name FROM addons WHERE enabled=1 AND menu_name<>'' ORDER BY sort_order,id")->fetchAll();
+$editing=null;$editingManifest='';$allAddons=[];
+if($view==='admin'&&$admin){
+    $allAddons=gv_addons($db);$editId=gv_int($_GET['edit']??0,1,2147483647,0);
+    foreach($allAddons as $a)if((int)$a['id']===$editId){$editing=$a;break;}
+    if($editing){try{$editingManifest=gv_open($editing['manifest_enc'],$key);}catch(GvError $e){$error='The saved manifest could not be opened. Enter a replacement URL.';}}
+}
+$posterCard=static function(array $item,string $type,bool $landscape=false):void{
+    $poster=$landscape?gv_image($item['backdrop_path']??null,'w780'):gv_image($item['poster_path']??null);
+    if($poster==='')$poster=gv_image($item['poster_path']??null);
+    $title=gv_title($item);$year=gv_year($item);
+?>
+<a class="poster-card" data-key="<?=gv_e($type)?>:<?=(int)$item['id']?>" data-genres="<?=gv_e(implode(',',array_filter((array)($item['genre_ids']??[]),'is_int')))?>" href="<?=gv_link(['view'=>'title','type'=>$type,'id'=>(int)$item['id']])?>">
+    <div class="poster-image"><?php if($poster!==''):?><img loading="lazy" src="<?=gv_e($poster)?>" alt="<?=gv_e($title)?>"><?php else:?><span class="no-poster"><?=gv_e($title)?></span><?php endif;?><?php if(!empty($item['overview'])):?><span class="gc-summary"><?=gv_e(gv_text($item['overview'],350))?></span><?php endif;?></div>
+    <span class="poster-title"><?=gv_e($title)?></span><span class="poster-year"><?=gv_e($year?:($type==='tv'?'Series':'Movie'))?></span>
+</a>
+<?php };
+$recommendationPanel=static function() use($recommendations,$recommendationHeading,$type,$nativeRoute,$nativeRecommendations,$catalogAddonId,$catalogKey,$nativeExtra):void{
+if($nativeRoute){?>
+<aside class="card recommendations-panel" aria-labelledby="recommendations-heading">
+    <div class="recommendations-heading"><h2 id="recommendations-heading">More from this category</h2></div>
+    <?php if($nativeRecommendations):?><div class="recommendations-list">
+        <?php foreach($nativeRecommendations as $tile):?>
+        <a class="recommendation-card" href="<?=gv_link(gv_native_target($catalogAddonId,$tile['native_type'],$tile['id'],$catalogKey,$nativeExtra))?>">
+            <div class="recommendation-art poster-fallback"><?php if($tile['poster']):?><img loading="lazy" decoding="async" referrerpolicy="no-referrer" src="<?=gv_e($tile['poster'])?>" alt=""><?php else:?><span class="recommendation-placeholder" aria-hidden="true">▶</span><?php endif;?></div>
+            <div class="recommendation-info"><strong><?=gv_e($tile['title'])?></strong></div>
+            <span class="recommendation-arrow" aria-hidden="true">›</span>
+        </a><?php endforeach;?>
+    </div><?php else:?><p class="muted small">No additional items available from this category.</p><?php endif;?>
+</aside>
+<?php return;}
+?>
+<aside class="card recommendations-panel" aria-labelledby="recommendations-heading">
+    <div class="recommendations-heading"><h2 id="recommendations-heading"><?=gv_e($recommendationHeading)?></h2></div>
+    <?php if($recommendations):?>
+    <div class="recommendations-list">
+        <?php foreach($recommendations as $item):
+            $title=gv_title($item);$year=gv_year($item);
+            $art=gv_image($item['backdrop_path']??null,'w500');
+            $posterFallback=$art==='';
+            if($posterFallback)$art=gv_image($item['poster_path']??null,'w342');
+        ?>
+        <a class="recommendation-card" href="<?=gv_link(['view'=>'title','type'=>$type,'id'=>(int)$item['id']])?>">
+            <div class="recommendation-art<?=$posterFallback?' poster-fallback':''?>">
+                <?php if($art!==''):?><img src="<?=gv_e($art)?>" alt="" loading="lazy" decoding="async"><?php else:?><span class="recommendation-placeholder" aria-hidden="true">▶</span><?php endif;?>
+            </div>
+            <div class="recommendation-info"><strong><?=gv_e($title)?></strong><span><?=gv_e($year?:($type==='tv'?'Series':'Movie'))?><?php if($year):?> · <?=$type==='tv'?'Series':'Movie'?><?php endif;?></span></div>
+            <span class="recommendation-arrow" aria-hidden="true">›</span>
+        </a>
+        <?php endforeach;?>
+    </div>
+    <?php else:?><p class="muted small">No recommendations available right now.</p><?php endif;?>
+</aside>
+<?php }; ?>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
+<title><?=gv_e($site)?><?=isset($details['id'])?' — '.gv_e(gv_title($details)):''?></title>
+<style nonce="<?=gv_e($nonce)?>">
+:root {
+    color-scheme: dark;
+    --bg:#0b0c12;--surface:#13151f;--surface2:#1b1e2b;--line:#282b3a;
+    --fg:#f5f6fa;--muted:#aeb1c3;--accent:#ad7bff;--accent2:#7c3aed;
+    --ok:#9dceaa;--danger:#f4a9a1;--serif:Georgia,"Times New Roman",serif;
+    --sans:system-ui,-apple-system,"Segoe UI",Arial,sans-serif;--gutter:clamp(20px,3.12vw,64px);
+}
+*{box-sizing:border-box}html{min-height:100%;scrollbar-color:#514b41 var(--bg)}
+body{margin:0;min-height:100vh;background:var(--bg);font:16px/1.48 var(--sans);color:var(--fg)}
+a{color:inherit;text-decoration:none}button,input,select,textarea{font:inherit}
+button,a,input,select,textarea,summary{touch-action:manipulation}button,summary{cursor:pointer}
+button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:4px}
+.top{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:clamp(18px,2.65vw,44px);min-height:60px;padding:8px var(--gutter);background:#1b1b19f5;border-bottom:1px solid #383631;backdrop-filter:blur(16px)}
+.brand{display:flex;align-items:center;gap:14px;min-width:0;flex:none;font-family:var(--sans);font-weight:350;font-size:clamp(17px,1.5vw,25px);letter-spacing:.20em;text-transform:uppercase;white-space:nowrap}
+.brand>span:last-child{max-width:280px;overflow:hidden;text-overflow:ellipsis}
+.brand-mark{display:block;position:relative;width:36px;height:30px;flex:none}
+.brand-mark:before,.brand-mark:after{content:"";position:absolute;width:22px;height:20px;border:1.6px solid #e2cba6;transform:rotate(-10deg);top:5px}
+.brand-mark:before{left:1px}.brand-mark:after{left:12px;top:2px;transform:rotate(-8deg)}
+.nav{display:flex;align-items:center;gap:clamp(16px,2.65vw,44px);padding-left:clamp(18px,2.4vw,40px);border-left:1px solid #6d6558;flex:none;white-space:nowrap;font:clamp(16px,1.26vw,22px)/1.2 var(--serif)}
+.nav a{position:relative;padding:8px 1px;color:#e5dfd5}
+.nav a:after{content:"";position:absolute;bottom:0;left:0;right:0;height:2px;background:transparent}
+.nav a.active:after,.nav a:hover:after{background:var(--accent)}
+.nav a.active{color:#f9edd9}.spacer{flex:1;min-width:0}
+.search{display:flex;align-items:center;gap:9px;border:1px solid #514d45;border-radius:14px;padding:0 13px;min-width:150px;width:min(320px,23vw);flex:0 1 328px;background:#242421}
+.search input[type=search]{border:0;background:transparent;padding:8px 0;font:clamp(13px,1.05vw,17px)/1.3 var(--serif);width:100%;min-width:0;outline:none}
+.search input::placeholder{color:#a69e91}.search:focus-within{border-color:var(--accent)}
+.search-icon{display:block;position:relative;background:none;border:0;width:24px;height:27px;flex:none;padding:0}
+.search-icon:before{content:"";position:absolute;left:4px;top:4px;width:14px;height:14px;border:1.5px solid var(--fg);border-radius:100%}
+.search-icon:after{content:"";position:absolute;left:17px;top:18px;width:8px;height:1.5px;background:var(--fg);transform:rotate(45deg)}
+.account-menu{position:relative;flex:none;padding-left:clamp(14px,1.8vw,30px);border-left:1px solid #6d6558}
+.account-menu summary{display:flex;align-items:center;gap:12px;list-style:none;font:clamp(15px,1.2vw,20px)/1 var(--serif)}
+.account-menu summary::-webkit-details-marker{display:none}
+.account-avatar{position:relative;display:flex;align-items:center;justify-content:center;overflow:hidden;width:39px;height:39px;border:1px solid #a69374;background:#302d27;border-radius:50%;flex:none}
+.account-avatar:before{content:"";width:12px;height:12px;position:absolute;top:7px;background:#a69374;border-radius:50%}
+.account-avatar:after{content:"";width:27px;height:22px;position:absolute;top:21px;background:#a69374;border-radius:50% 50% 0 0}
+.account-caret{font-family:var(--sans);font-size:14px;color:var(--muted)}
+.account-dropdown{position:absolute;top:calc(100% + 12px);right:0;min-width:190px;background:#25231f;border:1px solid #605444;border-radius:5px;padding:6px;box-shadow:0 12px 25px #0007}
+.account-dropdown a{display:block;padding:11px 13px;font:14px var(--sans);border-radius:4px}
+.account-dropdown a:hover{background:#383127;color:var(--accent)}
+.wrap{width:100%;max-width:1920px;margin:0 auto;padding:36px var(--gutter) 56px}
+.home-wrap{padding:0 0 42px;max-width:none}
+.home-wrap>.alert{margin:20px var(--gutter)}
+.hero{position:relative;display:flex;align-items:center;isolation:isolate;overflow:hidden;min-height:clamp(350px,32vw,565px);background:#1b1a18;margin:0 0 28px}
+.hero-art{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:center 43%;z-index:-2}
+.hero:after{content:"";position:absolute;inset:0;z-index:-1;pointer-events:none;background:linear-gradient(90deg,#0b0c12 0%,#0b0c12f5 7%,#0b0c12c9 27%,#0b0c1248 56%,#0b0c1200 82%),linear-gradient(0deg,#0b0c12 0%,#0b0c1200 42%)}
+.hero-home{min-height:clamp(330px,23.2vw,465px);margin:0;align-items:center}
+.hero-home .hero-art{left:auto;right:0;width:77%;object-position:center 38%}
+.hero-home:after{background:linear-gradient(90deg,#0b0c12 0%,#0b0c12f2 8%,#0b0c12c2 27%,#0b0c1228 56%,transparent 87%),linear-gradient(0deg,#0b0c12 0%,#0b0c1200 30%)}
+.hero-body{padding:clamp(30px,3.2vw,60px) clamp(28px,4.3vw,86px);position:relative;width:min(100%,900px);max-width:65%}
+.hero-home .hero-body{padding-top:28px;padding-bottom:45px;width:min(100%,950px);max-width:72%}
+.title-meta{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:0 0 10px;font:500 clamp(12px,.92vw,16px) var(--sans);letter-spacing:.18em;text-transform:uppercase;color:#efe4d4}
+.meta-dot{font-size:12px;color:var(--accent)}
+.hero h1,.hero h2{margin:0 0 12px;font-family:var(--serif);font-weight:400;text-transform:uppercase;font-size:clamp(33px,3.8vw,76px);line-height:1.05;letter-spacing:-.018em;overflow-wrap:break-word}
+.hero p{font:clamp(17px,1.39vw,24px)/1.32 var(--serif);color:#e1e3ed;margin:0 0 24px;max-width:645px;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.hero-home p{-webkit-line-clamp:2;margin-bottom:26px}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:9px;background:var(--accent2);border:1px solid var(--accent2);color:#17140f;padding:10px 18px;border-radius:4px;font:600 14px/1.3 var(--sans);transition:background .16s,border-color .16s}
+.btn:hover{background:#f3d6ae;border-color:#f3d6ae}
+.btn.secondary{background:transparent;border-color:#8d8171;color:var(--fg)}.btn.secondary:hover{border-color:var(--accent);background:#ad7bff12}
+.btn.danger{background:#3b2622;border-color:#7d4d43;color:#ffd0c4}.btn:disabled{opacity:.47;cursor:not-allowed}
+.btn-row{display:flex;align-items:center;flex-wrap:wrap;gap:12px}
+.hero .btn-row{gap:23px}.hero .btn{font:400 clamp(17px,1.22vw,22px)/1.2 var(--serif);min-height:50px;padding:12px clamp(20px,2.25vw,38px)}
+.hero-watch{min-width:190px}.hero-info{min-width:150px}
+.shelf{padding:0 var(--gutter);margin:0 0 30px;position:relative;z-index:1}
+.movie-shelf{margin-top:-10px}
+.section-title{display:flex;justify-content:space-between;align-items:baseline;gap:15px;margin:0 0 17px}
+.section-title h1,.section-title h2{font:400 clamp(25px,2.02vw,36px)/1.15 var(--serif);letter-spacing:-.015em;margin:0}
+.catalog-title{margin-bottom:27px}.catalog-title h1{font-size:clamp(32px,3.1vw,52px)}
+.view-all{display:inline-flex;gap:11px;align-items:center;white-space:nowrap;color:var(--accent);font:400 clamp(15px,1.13vw,20px)/1.2 var(--serif)}
+.view-all span{font-size:30px;line-height:.65}.view-all:hover{text-decoration:underline}
+.grid{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:26px 16px}
+.shelf .grid{gap:18px 16px}
+.poster-card{min-width:0;display:flex;flex-direction:column;gap:3px}
+.poster-image{position:relative;aspect-ratio:2/3;background:#1b1d28;border-radius:3px;overflow:hidden;display:grid;place-items:center;transition:filter .18s,box-shadow .18s}
+.poster-image img{width:100%;height:100%;object-fit:cover;object-position:center 45%}
+.poster-card:hover .poster-image{filter:brightness(1.1);box-shadow:0 0 0 1.5px #ad7bff}
+.poster-card:focus-visible{outline:2px solid var(--accent)}
+.movie-shelf .poster-image{aspect-ratio:6/7}
+.poster-title{font:400 clamp(15px,1.13vw,20px)/1.22 var(--serif);text-transform:uppercase;margin-top:5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.poster-year{font:400 clamp(14px,1.03vw,18px)/1.2 var(--serif);color:#a4a8b9}
+.series-shelf .grid{grid-template-columns:repeat(4,minmax(0,1fr))}
+.series-shelf .poster-image{aspect-ratio:16/9}
+.no-poster{padding:14px;text-align:center;font:400 18px var(--serif);color:var(--muted)}
+.catalog-grid{grid-template-columns:repeat(6,minmax(0,1fr))}
+.narrow{width:min(620px,100%);margin:35px auto}
+.muted{color:var(--muted)}.small{font-size:13px}.help{font-size:13px;color:var(--muted);font-weight:400}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:24px;margin:0 0 20px}
+.card h2,.card h3{font-family:var(--serif);font-weight:400;margin:0 0 13px}.card h2{font-size:25px}
+.card p{margin:7px 0 13px}.empty{padding:36px;text-align:center;color:var(--muted)}
+.alert{background:#362c21;border:1px solid #7b654a;color:#e9d1ac;padding:13px 16px;border-radius:5px;margin:0 0 19px;white-space:pre-wrap}
+.alert.error{background:#382521;border-color:#864c41;color:#ffd1c6}.alert.ok{background:#253429;border-color:#49674d;color:#d1efcc}
+.genres{display:flex;gap:8px;flex-wrap:wrap;margin:13px 0}.chip{border:1px solid #685a49;background:#241f19;border-radius:3px;padding:4px 10px;color:#e7d6bd;font-size:12px}
+.pagination{display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:16px;margin:35px 0 0}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:24px}
+.watch-wrap .layout{grid-template-columns:minmax(0,2.15fr) minmax(260px,1fr);align-items:start}
+.form-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}.form-grid .wide{grid-column:1/-1}
+label.field{display:flex;flex-direction:column;gap:6px;font-size:14px;font-weight:600;color:#e8e9f3}
+input:not([type=checkbox]):not([type=range]),select,textarea{background:#10121b;color:var(--fg);border:1px solid #373949;border-radius:5px;padding:10px 12px;width:100%;min-width:0}
+textarea{min-height:80px;resize:vertical}.check{display:flex;gap:9px;align-items:flex-start;line-height:1.4;color:#ced1df;font-size:14px;margin:13px 0}
+.check input{accent-color:var(--accent);margin:3px 0 0;flex:none}.form-actions{margin-top:17px;display:flex;gap:10px;flex-wrap:wrap}
+.source-row,.addon-row{border-top:1px solid var(--line);padding:14px 0;display:flex;align-items:center;justify-content:space-between;gap:12px}
+.source-row:first-of-type,.addon-row:first-of-type{border-top:0}
+.source-row strong,.addon-row strong{overflow-wrap:anywhere}.source-row>div,.addon-row>div{min-width:0}
+.source-detail{font-size:13px;color:var(--muted);white-space:pre-line;overflow-wrap:anywhere}
+.source-list{max-height:60vh;overflow:auto;padding-right:6px}.state{font-size:12px;font-weight:700;color:var(--ok)}.off{color:var(--muted)}
+.player{position:relative;border:1px solid var(--line);border-radius:5px;background:black;aspect-ratio:16/9;overflow:hidden}
+.player video{width:100%;height:100%;object-fit:contain}.player-toolbar{display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;padding-top:14px}
+.player-toolbar .btn{min-height:42px}.player-setting{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--muted)}
+.player-setting select{min-height:42px;width:auto;max-width:100%;padding:8px 10px}.player-toolbar .check{flex-direction:row;align-items:center;margin:0 0 12px;gap:6px}
+#player-status{min-height:20px;margin-top:10px;overflow-wrap:anywhere}
+.episode{display:grid;grid-template-columns:140px minmax(0,1fr) auto;gap:16px;align-items:center;padding:13px 0;border-top:1px solid var(--line)}
+.episode:first-of-type{border-top:0}.episode img,.episode-still{width:140px;aspect-ratio:16/9;object-fit:cover;background:var(--surface2);border-radius:4px}
+.episode h3{margin:0 0 4px;font-size:17px}.episode p{margin:0;color:var(--muted);font-size:13px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.season-tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:13px}
+.footer{color:var(--muted);font-size:12px;text-align:center;padding:20px 16px;border-top:1px solid var(--line)}.footer a{color:var(--accent)}
+code{overflow-wrap:anywhere;color:var(--accent)}.mini{margin:0}.mini button{margin:0}.admin-heading{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:0 0 18px}
+.admin-heading h1{font:400 34px var(--serif);margin:0}.setup-step{padding:13px;background:#231e17;border:1px solid var(--line);border-radius:5px;margin-bottom:15px}.warning{color:#edc593}
+@media(max-width:1280px){
+    .top{gap:18px}.nav{gap:22px;padding-left:20px}.brand{font-size:18px;letter-spacing:.16em;gap:10px}.brand-mark{width:32px}
+    .search{width:25vw;max-width:260px}.account-menu{padding-left:15px}.account-menu summary{gap:9px}
+    .hero-home .hero-body{max-width:80%}.hero h1{font-size:clamp(34px,4.2vw,62px)}
+}
+@media(max-width:1100px){
+    .top{flex-wrap:wrap;gap:8px 16px;padding:10px var(--gutter)}.brand{flex:1}.top .spacer{display:none}
+    .account-menu{order:2;border-left:0;padding-left:0}.nav{order:3;width:100%;border-left:0;padding:0;justify-content:space-between;gap:16px;font-size:18px}
+    .search{order:4;width:100%;max-width:none;flex:1 0 100%}.hero-home .hero-body{max-width:90%}
+    .hero-home{min-height:350px}.hero-home:after{background:linear-gradient(90deg,#0b0c12 0%,#0b0c12a8 42%,#0b0c1225 100%),linear-gradient(0deg,#0b0c12 0%,transparent 35%)}
+    .layout,.watch-wrap .layout{grid-template-columns:1fr}.grid,.catalog-grid{grid-template-columns:repeat(3,minmax(0,1fr));gap:20px 14px}
+    .series-shelf .grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media(max-width:560px){
+    :root{--gutter:18px}.top{position:relative}.brand{font-size:17px}.account-menu summary{font-size:15px;gap:7px}.account-avatar{width:33px;height:33px}.account-avatar:before{top:5px}.account-avatar:after{top:18px}
+    .nav{font-size:17px;gap:8px}.search{border-radius:8px}
+    .hero,.hero-home{min-height:430px;align-items:flex-end}.hero .hero-art,.hero-home .hero-art{width:100%;object-position:65% top}
+    .hero:after,.hero-home:after{background:linear-gradient(0deg,#0b0c12 0%,#0b0c12 12%,#0b0c12d9 39%,#0b0c1208 88%),linear-gradient(90deg,#0b0c1255,transparent)}
+    .hero .hero-body,.hero-home .hero-body{padding:36px var(--gutter) 42px;width:100%;max-width:none}
+    .hero h1,.hero h2{font-size:clamp(30px,8.6vw,43px)}.hero p{font-size:17px}.hero-home p{-webkit-line-clamp:3}
+    .hero .btn{min-height:45px;font-size:17px;padding:10px 16px}.hero-watch,.hero-info{min-width:0}
+    .hero .btn-row{gap:10px}.movie-shelf{margin-top:-4px}.shelf{margin-bottom:26px}.section-title{margin-bottom:12px}
+    .grid,.catalog-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:18px 12px}.shelf .grid{gap:16px 12px}
+    .form-grid{grid-template-columns:1fr}.card{padding:17px}.source-row,.addon-row{flex-wrap:wrap}
+    .episode{grid-template-columns:95px minmax(0,1fr);gap:12px}.episode img,.episode-still{width:95px}.episode .btn{grid-column:2;justify-self:start}
+}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+
+/* Dedicated player-only routes: silent server cycling, edge-to-edge video. */
+.player-only{background:#000;min-height:100vh;min-height:100dvh;height:100vh;height:100dvh;overflow:hidden;color:#eee}
+.player-only .wrap{max-width:none;width:100%;padding:0;min-height:100vh;min-height:100dvh}
+.player-only .standalone-layout{display:block;position:relative;height:100vh;height:100dvh;overflow:hidden}
+.player-only .playback-area{position:relative;width:100%;height:100%;background:#000}
+.player-only .player{width:100%;height:100%;aspect-ratio:auto;border:0;border-radius:0;overflow:hidden}
+.player-only .player video{display:block;width:100%;height:100%;object-fit:contain}
+.standalone-source-data{display:none!important}
+.player-only #player-status{position:absolute;width:1px;height:1px;min-height:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap;margin:-1px;padding:0;border:0}
+.player-only #player-status.playback-failed{width:auto;height:auto;min-height:0;clip-path:none;overflow:visible;white-space:normal;position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);margin:0;padding:14px 20px;text-align:center;color:#e8e8e8;background:#111d;border-radius:6px;max-width:min(480px,90vw);pointer-events:none}
+.player-only .card.empty,.player-only .alert{max-width:560px;margin:24px auto;text-align:center}
+@media(max-width:560px){.player-only .card.empty,.player-only .alert{margin:20px 12px}}
+/* Standalone playback chrome. Keep normal catalog and admin pages untouched. */
+.gc-embed-ui[hidden],.gc-embed-ui [hidden]{display:none!important}
+.gc-embed-ui{position:absolute;inset:0;z-index:3;pointer-events:none;color:#f4f0e9;font-family:var(--sans);font-size:13px}
+.gc-embed-ready video{cursor:pointer}
+.gc-embed-ready.gc-controls-hidden video{cursor:none}
+.player-only .gc-embed-ready ~ #player-status.playback-failed{width:1px;height:1px;min-height:0;clip-path:inset(50%);overflow:hidden;white-space:nowrap;margin:-1px;padding:0;border:0}
+.gc-embed-center{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);display:flex;flex-direction:column;align-items:center;gap:13px;text-align:center;width:min(90%,340px);pointer-events:none;text-shadow:0 1px 5px #000}
+/* The source wheel advances on actual failover, never on a fake timer. */
+.gc-embed-spinner{--wheel-progress:0%;position:relative;display:grid;place-items:center;width:clamp(84px,13vw,104px);aspect-ratio:1;border-radius:50%;background:conic-gradient(#ad7bff 0 var(--wheel-progress),#ffffff2a var(--wheel-progress) 100%);box-shadow:0 3px 30px #0005}
+.gc-embed-spinner::before{content:"";position:absolute;inset:5px;border-radius:50%;background:#101110}
+.gc-embed-spinner::after{content:"";position:absolute;inset:-5px;border:2px solid transparent;border-top-color:#ad7bff;border-right-color:#ad7bff45;border-radius:50%;animation:gc-player-spin 1.05s linear infinite}
+.gc-embed-wheel-number{position:relative;z-index:1;display:flex;flex-direction:column;gap:2px;text-shadow:none;line-height:1.05;color:#f5ede2}
+.gc-embed-wheel-number strong{font-size:clamp(20px,4vw,26px);font-weight:650;font-variant-numeric:tabular-nums;letter-spacing:.015em}
+.gc-embed-wheel-number small{font-size:10px;color:#bfb4a5;font-weight:500;letter-spacing:.07em;text-transform:uppercase}
+.gc-embed-message{font-variant-numeric:tabular-nums}
+@keyframes gc-player-spin{to{transform:rotate(360deg)}}
+.gc-embed-message{font-size:13px;color:#e8e4dc;line-height:1.5}
+.gc-embed-center button{pointer-events:auto;background:#ad7bff;border:0;border-radius:999px;color:#1c1914;min-width:76px;min-height:48px;padding:12px 22px;font-weight:650;box-shadow:0 5px 35px #0007}
+.gc-embed-center button:hover{background:#f5ddb9}
+.gc-embed-chrome{position:absolute;bottom:0;left:0;right:0;padding:44px clamp(12px,2.5vw,42px) max(13px,env(safe-area-inset-bottom));background:linear-gradient(transparent,#0009 36%,#000e);transition:opacity .22s ease-out;pointer-events:auto}
+.gc-controls-hidden .gc-embed-chrome{opacity:0;pointer-events:none}
+.gc-embed-progress{width:100%;display:block;accent-color:#ad7bff;cursor:pointer;height:16px;margin:0 0 7px;padding:0;border:0;background:transparent;box-shadow:none}
+.gc-embed-progress:disabled{opacity:.5;cursor:default}
+.gc-embed-row{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.gc-embed-row button,.gc-embed-settings button{background:transparent;border:0;color:#faf7f2;border-radius:6px;min-height:40px;min-width:40px;padding:6px 9px;font:600 14px/1.1 var(--sans);text-shadow:0 1px 5px #000;white-space:nowrap}
+.gc-embed-row button:hover,.gc-embed-row button[aria-expanded=true]{background:#ffffff20}
+.gc-embed-row button:disabled{opacity:.35;cursor:default;background:transparent}
+.gc-embed-row button.gc-embed-track-button{font-size:12px;letter-spacing:.01em}
+.gc-embed-row button:focus-visible,.gc-embed-center button:focus-visible{outline:2px solid #ad7bff;outline-offset:2px}
+.gc-embed-row button.gc-embed-play{font-size:19px}
+.gc-embed-time{font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap;line-height:1.2;color:#f1e9da}
+.gc-embed-volume{width:76px;max-width:12vw;accent-color:#ad7bff;height:16px}
+.gc-embed-spacer{flex:1}
+.gc-embed-settings{position:absolute;bottom:80px;right:clamp(12px,2.5vw,42px);width:min(290px,calc(100vw - 24px));max-height:calc(100dvh - 100px);overflow:auto;pointer-events:auto;display:grid;gap:12px;padding:16px;background:#181817f5;border:1px solid #ffffff24;border-radius:10px;box-shadow:0 10px 32px #0007}
+.gc-embed-settings label{display:grid;grid-template-columns:1fr minmax(95px,1fr);gap:10px;align-items:center;font-size:13px;color:#e5ded2}
+.gc-embed-settings select{width:100%;min-width:0;padding:7px 8px;background:#2d2a26;border:1px solid #54504a;border-radius:5px;color:white;font-size:12px}
+.gc-embed-settings .gc-embed-settings-heading{display:flex;align-items:center;justify-content:space-between;font-weight:650;font-size:14px}
+.gc-embed-settings-heading button{min-height:28px;min-width:28px;padding:4px}
+@media(max-width:540px){.gc-embed-row{gap:2px}.gc-embed-row button{min-width:33px;min-height:38px;font-size:12px;padding:4px 6px}.gc-embed-volume{display:none}.gc-embed-time{font-size:11px}.gc-embed-chrome{padding-left:8px;padding-right:8px}.gc-embed-settings{bottom:73px}}
+@media(max-width:440px){.gc-embed-row{flex-wrap:wrap}.gc-embed-time{order:-1;flex-basis:100%;padding:1px 0 3px}.gc-embed-settings{bottom:94px}}
+@media(max-width:340px){.gc-embed-row button{min-width:29px;padding:3px 4px}.gc-embed-time{font-size:10px}.gc-embed-row{gap:1px}}
+@media(max-height:290px){.gc-embed-chrome{padding-top:22px;padding-bottom:5px}.gc-embed-row button{min-height:30px}.gc-embed-settings{bottom:57px}}
+@media(prefers-reduced-motion:reduce){.gc-embed-chrome{transition:none}.gc-embed-spinner::after{animation:none}}
+
+
+.addon-catalog-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px}
+.catalog-tile{display:flex;flex-direction:column;justify-content:center;gap:8px;min-height:91px;padding:19px;background:#13151f;border:1px solid #282b3a;border-radius:4px}
+.catalog-tile:hover{border-color:var(--accent);background:#1b1b2c}
+.catalog-tile strong{font:400 21px/1.2 var(--serif);overflow-wrap:anywhere}
+.catalog-tile span{font-size:13px;color:var(--muted)}
+.catalog-group{margin:0 0 35px}
+.catalog-filter{display:flex;align-items:flex-end;flex-wrap:wrap;gap:12px;margin:0 0 28px}
+.catalog-filter label{min-width:160px;flex:0 1 280px}.catalog-filter .btn{min-height:43px}
+@media(min-width:1101px) and (max-width:1440px){.top{gap:14px}.nav{gap:17px;padding-left:16px}.brand{font-size:17px}.search{flex:0 1 240px}.account-menu{padding-left:12px}.account-menu summary{gap:6px}}
+@media(max-width:1100px){.nav{gap:10px;flex-wrap:wrap}.addon-catalog-grid{grid-template-columns:repeat(auto-fit,minmax(180px,1fr))}}
+@media(max-width:560px){.nav{font-size:15px;gap:7px}.addon-catalog-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.catalog-tile{padding:13px;min-height:82px}.catalog-tile strong{font-size:17px}.catalog-filter label{flex:1 1 140px;min-width:0}}
+
+
+/* GameChanger OTT — consistent cinematic theme across catalog, details, admin and player. */
+:root{--bg:#0b0c12;--surface:#13151f;--surface2:#1b1e2b;--line:#282b3a;--fg:#f5f6fa;--muted:#aeb1c3;--accent:#ad7bff;--accent2:#7c3aed;--ok:#70d7a8;--danger:#f9a8a8;--gutter:clamp(20px,2.1vw,42px);--serif:var(--sans)}
+html{scrollbar-color:#38354a var(--bg);scroll-behavior:smooth}
+body:not(.player-only){background:var(--bg);color:var(--fg)}
+.top{min-height:70px;padding:10px clamp(22px,2.5vw,48px);background:#10111af7;border-bottom:1px solid #232534;gap:clamp(16px,2.15vw,36px);backdrop-filter:blur(18px)}
+.brand{font-family:var(--sans);font-weight:750;font-size:clamp(15px,1.25vw,23px);letter-spacing:-.035em;gap:12px;text-transform:uppercase}
+.brand-mark{width:34px;height:34px;isolation:isolate}
+.brand-mark:before,.brand-mark:after{width:100%;height:100%;left:0;top:0;border:0;transform:none;position:absolute}
+.brand-mark:before{background:linear-gradient(140deg,#c084fc 0%,#8b5cf6 40%,#6d28d9 85%);clip-path:polygon(5% 2%,97% 50%,5% 98%,5% 2%)}
+.brand-mark:after{background:#10111a;width:58%;height:58%;top:21%;left:24%;clip-path:polygon(0 0,100% 50%,0 100%)}
+.nav{font:500 clamp(14px,1.12vw,18px)/1.2 var(--sans);gap:clamp(14px,2.52vw,44px);padding-left:clamp(16px,2.65vw,45px);border-left:1px solid #363849}
+.nav a{color:#c6c8d3;padding:12px 0 15px;transition:color .16s}
+.nav a.active{font-weight:680;color:#fff}.nav a:hover{color:#fff}
+.nav a:after{height:3px;border-radius:2px}
+.search{background:#191b26;border:1px solid #3e4254;border-radius:100px;flex:0 1 340px;width:min(320px,22vw);padding:0 12px;gap:7px}
+.search input[type=search]{font:400 15px/1.3 var(--sans);padding:10px 0;color:var(--fg)}
+.search input::placeholder{color:#999daf}
+.search-icon:before{border-color:#e3e4ed}.search-icon:after{background:#e3e4ed}
+.admin-link{border-left:1px solid #363849;padding-left:clamp(15px,2vw,30px);font-size:15px;white-space:nowrap;color:#e4e4ed;flex:none}
+.admin-link:hover,.admin-link.active{color:var(--accent)}
+.wrap{max-width:1920px;padding-top:32px}.home-wrap{max-width:none;padding-top:0}
+.hero-carousel{position:relative;isolation:isolate}
+.hero-carousel .hero[hidden]{display:none!important}
+.hero{background:#0d0f18;border-radius:12px;min-height:clamp(320px,28vw,530px);margin:0 0 24px}
+.hero-art{object-position:center 44%;width:100%;height:100%}
+.hero:after{background:linear-gradient(90deg,#0b0c12f2 0%,#0b0c12c7 28%,#0b0c1263 56%,#0b0c1200 100%),linear-gradient(0deg,#0b0c12 0%,#0b0c1200 43%)}
+.hero-home{min-height:0;height:clamp(350px,26.7vw,520px);border-radius:0;margin:0}
+.hero-home .hero-art{width:100%;object-position:center 40%}
+.hero-home:after{background:linear-gradient(90deg,#0b0c12f3 0%,#0b0c12bf 27%,#0b0c1240 58%,transparent 100%),linear-gradient(0deg,#0b0c12 0%,#0b0c12b0 10%,transparent 40%)}
+.hero-home .hero-body,.hero .hero-body{position:relative;padding:clamp(26px,3vw,52px) clamp(24px,3.4vw,64px);width:min(100%,970px);max-width:68%}
+.hero-home .hero-body{padding-top:24px;padding-bottom:44px}
+.hero h1,.hero h2{font-family:var(--sans);font-size:clamp(34px,3.5vw,66px);font-weight:800;line-height:1.04;letter-spacing:-.035em;text-transform:uppercase;margin:0 0 14px;max-width:900px}
+.hero-home h1{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.title-meta{font:500 clamp(13px,1.12vw,19px)/1.3 var(--sans);letter-spacing:0;text-transform:none;color:#e0e2ef;gap:9px;margin:0 0 12px}
+.meta-dot{color:#bcbdd0}
+.hero p{font:400 clamp(14px,1.15vw,20px)/1.5 var(--sans);color:#e1e3ed;max-width:640px;margin:0 0 24px}
+.hero-home p{-webkit-line-clamp:2}
+.btn{background:var(--accent2);border-color:var(--accent2);color:#fff;border-radius:7px;font-family:var(--sans);font-weight:650;min-height:42px}
+.btn:hover{background:#9253fa;border-color:#9253fa}
+.btn.secondary{background:#11131b66;border-color:#727589;color:#f3f4fb}.btn.secondary:hover{background:#252037;border-color:var(--accent)}
+.btn.danger{background:#39212b;border-color:#7c394a;color:#ffd5da}
+.hero .btn{font:650 clamp(14px,1.13vw,18px)/1.2 var(--sans);min-height:49px;padding:12px clamp(17px,1.65vw,30px);border-radius:8px}
+.hero .btn-row{gap:18px}.hero-watch{min-width:175px;background:linear-gradient(120deg,#8b46ef,#7431db);box-shadow:0 5px 22px #6d28d92a}.hero-info{min-width:135px}
+.hero-pagination{position:absolute;z-index:3;right:var(--gutter);bottom:25px;display:flex;align-items:center;gap:12px}
+.hero-pagination button{border:0;background:transparent;color:#fff;min-width:36px;min-height:36px;padding:3px;line-height:1;font-size:25px;border-radius:5px}
+.hero-pagination button:hover{background:#ffffff14}
+.hero-pagination .hero-dot{min-width:22px;min-height:32px;display:grid;place-items:center;padding:0}
+.hero-dot:before{content:"";width:8px;height:8px;background:#888b9a;border-radius:50%;transition:background .15s}
+.hero-dot[aria-current=true]:before{background:var(--accent);box-shadow:0 0 8px #a855f766}
+.shelf{margin:0 0 38px;padding:0 var(--gutter)}.movie-shelf{margin-top:-5px}
+.section-title{margin-bottom:16px;align-items:center}.section-title h1,.section-title h2{font-family:var(--sans);font-weight:720;font-size:clamp(23px,1.93vw,34px);letter-spacing:-.035em}
+.catalog-title h1{font-size:clamp(30px,2.8vw,48px)}
+.view-all{font-family:var(--sans);font-size:clamp(14px,1vw,17px);font-weight:550;color:var(--accent)}
+.view-all span{font-size:23px;line-height:.8}
+.grid,.catalog-grid,.movie-shelf .grid,.series-shelf .grid{grid-template-columns:repeat(8,minmax(0,1fr));gap:22px 13px}
+.shelf .grid{gap:20px 12px}
+.poster-image,.movie-shelf .poster-image,.series-shelf .poster-image{aspect-ratio:2/3;border-radius:8px;background:#1b1d28;box-shadow:0 1px 4px #0002}
+.poster-image img{object-position:center;display:block}
+.poster-card{gap:2px;transition:transform .2s ease}
+.poster-card:hover{transform:translateY(-3px)}.poster-card:hover .poster-image{box-shadow:0 0 0 2px #9660ff;filter:brightness(1.06)}
+.poster-title{font-family:var(--sans);font-size:clamp(13px,1.04vw,17px);font-weight:650;text-transform:none;letter-spacing:-.012em;margin-top:6px}
+.poster-year{font-family:var(--sans);font-size:12px;line-height:1.35;color:#a4a8b9}
+.home-wrap .poster-year{display:none}
+.no-poster{font-family:var(--sans);font-weight:650;color:#c9cadd}
+.card,.catalog-tile{background:var(--surface);border:1px solid var(--line);border-radius:10px;box-shadow:0 3px 15px #0001}
+.card h2,.card h3{font-family:var(--sans);font-weight:700;letter-spacing:-.025em}
+.catalog-tile strong{font-family:var(--sans);font-weight:650;font-size:17px}
+.catalog-tile:hover{background:#1b1b2c;border-color:#6749a8}
+.alert{background:#242039;border-color:#59469a;color:#e6dcff}
+.alert.error{background:#331e2a;border-color:#794657;color:#ffd5df}.alert.ok{background:#163329;border-color:#387a5f;color:#d5f5e7}
+.chip{background:#1b192b;border-color:#39304f;color:#ded8ed;border-radius:5px}
+label.field{color:#e8e9f3}
+input:not([type=checkbox]):not([type=range]),select,textarea{background:#10121b;border:1px solid #373949;border-radius:7px;color:#f2f2f8}
+.search input[type=search]{background:transparent;border:0;border-radius:0}
+.check{color:#ced1df}
+.footer{border-color:#262839;color:#9194a8}
+.admin-heading h1{font-family:var(--sans);font-weight:720;letter-spacing:-.035em}
+.admin-wrap{max-width:1510px}
+.detail-wrap{max-width:1480px}.detail-wrap .hero{min-height:clamp(310px,29vw,490px)}
+
+
+
+
+
+
+
+.episode.is-selected{background:#1e1931;border-radius:6px;padding-left:9px;padding-right:9px}
+.episode.is-selected .btn{background:#7c3aed;border-color:#7c3aed;color:#fff}
+.gc-embed-brand{position:absolute;top:clamp(12px,2.8vw,32px);left:clamp(14px,2.7vw,42px);display:flex;align-items:center;gap:9px;color:#fff;font-size:clamp(12px,1.3vw,22px);font-weight:750;letter-spacing:-.025em;text-transform:uppercase;opacity:1;pointer-events:none;text-shadow:0 2px 8px #0009;transition:opacity .22s ease}
+.gc-embed-brand .brand-mark{width:clamp(21px,2.55vw,36px);height:clamp(21px,2.55vw,36px)}
+.gc-embed-brand .brand-mark:after{background:#10111a}
+.gc-controls-hidden .gc-embed-brand{opacity:0}
+.gc-embed-ready.gc-loading video{filter:brightness(.48)}
+.gc-embed-center{gap:14px;width:min(90%,460px)}
+.gc-embed-spinner{--wheel-step:45deg;--wheel-gap:3deg;--wheel-active-start:0deg;--wheel-active-end:45deg;--wheel-progress:0%;width:clamp(100px,15vw,215px);aspect-ratio:1;background:none;box-shadow:none}
+.gc-embed-wheel-track{position:absolute;inset:0;border-radius:50%;background:conic-gradient(from -90deg,#44256c 0 var(--wheel-active-start),#b85cff var(--wheel-active-start) var(--wheel-active-end),#38234f var(--wheel-active-end) 360deg);mask-image:repeating-conic-gradient(from -90deg,#000 0 calc(var(--wheel-step) - var(--wheel-gap)),transparent calc(var(--wheel-step) - var(--wheel-gap)) var(--wheel-step));box-shadow:0 0 30px #8b5cf63d}
+.gc-embed-spinner::before{z-index:1;inset:15%;background:#0e1021e8;border:1px solid #7852b345;box-shadow:inset 0 0 36px #090714}
+.gc-embed-spinner::after{z-index:2;border-top-color:#cb77ff;border-right-color:#9c54f955;inset:-5px;border-width:2px}
+.gc-embed-wheel-number{z-index:3;gap:6px}.gc-embed-wheel-number strong{font-size:clamp(22px,3.1vw,46px);font-weight:750;color:#fff}
+.gc-embed-wheel-number small{color:#d2c5e8;font-size:clamp(9px,1vw,13px);letter-spacing:0;text-transform:none}
+.gc-embed-message{font-size:clamp(12px,1.1vw,18px);color:#e4daf6}
+.gc-embed-center button{background:#7c3aed;color:white;box-shadow:0 4px 30px #6d28d955}
+.gc-embed-center button:hover{background:#9253fa}
+.gc-embed-chrome{padding-bottom:max(16px,env(safe-area-inset-bottom));background:linear-gradient(transparent,#05040c99 36%,#05040cee)}
+.gc-embed-progress,.gc-embed-volume{accent-color:#a855f7;background:transparent;border:0;box-shadow:none;padding:0}
+.gc-embed-row button:focus-visible,.gc-embed-center button:focus-visible{outline-color:#b57aff}
+.gc-embed-row button.gc-embed-play{min-width:48px;min-height:48px;border:1.5px solid #ad63ff;border-radius:50%;box-shadow:0 0 12px #7c3aed48}
+.gc-embed-row button.gc-embed-track-button{border:1px solid #555367;border-radius:6px;padding:6px 12px;font-size:12px}
+.gc-embed-row button:hover,.gc-embed-row button[aria-expanded=true]{background:#7c3aed2e}
+.gc-embed-settings{background:#141521fa;border-color:#3b3451;border-radius:10px}
+.gc-embed-settings select{background:#202131;border-color:#49465c}
+@media(max-width:1320px) and (min-width:1101px){.top{gap:17px}.nav{gap:18px;padding-left:18px;font-size:14px}.brand{font-size:17px}.search{width:210px;flex:0 1 220px}.admin-link{padding-left:15px}}
+@media(max-width:1100px){.top{min-height:0;gap:12px 18px;padding:12px var(--gutter)}.brand{flex:1;font-size:19px}.admin-link{order:2;padding:0;border-left:0}.nav{order:3;justify-content:flex-start;gap:24px;width:100%;padding:0;border:0;font-size:15px}.search{order:4;width:100%;flex:1 0 100%;max-width:none}.hero-home{height:390px}.hero-home .hero-body{max-width:85%}.hero h1{font-size:clamp(32px,5vw,54px)}.grid,.catalog-grid,.movie-shelf .grid,.series-shelf .grid{grid-template-columns:repeat(4,minmax(0,1fr))}.poster-title{font-size:15px}}
+@media(max-width:560px){:root{--gutter:14px}.top{padding:10px var(--gutter);gap:4px 9px;position:relative}.brand{font-size:16px;gap:8px}.brand-mark{width:27px;height:27px}.nav{display:flex;overflow-x:auto;flex-wrap:nowrap;gap:21px;font-size:13px;padding:2px 0;scrollbar-width:none}.nav a{padding:8px 0 11px}.search{border-radius:8px}.search input[type=search]{font-size:13px;padding:9px 0}.admin-link{font-size:13px}.hero-home,.hero{height:430px;min-height:0;align-items:flex-end}.hero-home .hero-art,.hero .hero-art{object-position:65% center;max-width:none;width:100%}.hero-home:after,.hero:after{background:linear-gradient(0deg,#0b0c12 0%,#0b0c12ed 27%,#0b0c1270 61%,#0b0c1210 100%)}.hero .hero-body,.hero-home .hero-body{padding:24px var(--gutter) 62px;max-width:none;width:100%}.hero h1{font-size:33px;line-height:1.08}.hero .btn{min-height:43px;padding:10px 15px;font-size:14px}.hero-watch,.hero-info{min-width:0}.hero .btn-row{gap:10px}.hero p{font-size:14px;-webkit-line-clamp:3;margin-bottom:17px}.hero-pagination{bottom:15px;right:var(--gutter);gap:4px}.hero-pagination button{min-width:30px;min-height:28px}.grid,.catalog-grid,.movie-shelf .grid,.series-shelf .grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:18px 12px}.shelf{margin-bottom:28px}.movie-shelf{margin-top:0}.section-title h2{font-size:23px}.poster-title{font-size:14px}.detail-wrap .hero{min-height:0;height:430px}.detail-wrap .hero-body{padding:20px 16px 24px}.detail-wrap .hero p{-webkit-line-clamp:4}.gc-embed-row button.gc-embed-play{min-height:35px;min-width:35px}.gc-embed-row button.gc-embed-track-button{padding:5px 7px;font-size:10px}}
+@media(max-height:330px){.gc-embed-spinner{width:72px}.gc-embed-spinner::before{inset:15%}.gc-embed-wheel-number strong{font-size:17px}.gc-embed-wheel-number small{font-size:8px}.gc-embed-center{top:42%;gap:5px}.gc-embed-message{font-size:10px}.gc-embed-brand{top:7px!important;left:9px!important;font-size:10px!important}.gc-embed-brand .brand-mark{width:17px!important;height:17px!important}.gc-embed-chrome{padding-bottom:5px!important;padding-top:18px!important}.gc-embed-row button.gc-embed-play{min-width:29px;min-height:29px}.gc-embed-settings{bottom:56px;max-height:calc(100dvh - 65px);padding:9px;gap:8px}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+
+/* Watch and standalone routes share playback chrome, with compact sizing in the Watch layout. */
+.player video{display:block}
+.player:fullscreen{width:100%;height:100%;aspect-ratio:auto;border:0;border-radius:0;background:#000}
+.player:-webkit-full-screen{width:100%;height:100%;aspect-ratio:auto;border:0;border-radius:0;background:#000}
+.player:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+body:not(.player-only) .watch-wrap .player{container-type:inline-size}
+body:not(.player-only) .watch-wrap .player:not(:fullscreen) .gc-embed-spinner{width:clamp(72px,17cqw,215px)}
+body:not(.player-only) .watch-wrap .player:not(:fullscreen) .gc-embed-wheel-number strong{font-size:clamp(17px,3.1cqw,46px)}
+body:not(.player-only) .watch-wrap .player:not(:fullscreen) .gc-embed-wheel-number small{font-size:clamp(8px,1.5cqw,13px)}
+body:not(.player-only) .watch-wrap .player:not(:fullscreen) .gc-embed-settings{max-height:min(calc(100dvh - 100px),calc(56.25cqw - 65px));width:min(290px,calc(100cqw - 24px))}
+@container(max-width:600px){
+    .gc-embed-row{gap:2px}.gc-embed-row button{min-width:33px;min-height:34px;padding:4px 6px;font-size:12px}
+    .gc-embed-row button.gc-embed-play{min-width:35px;min-height:35px}
+    .gc-embed-row button.gc-embed-track-button{padding:5px 7px;font-size:10px}
+    .gc-embed-volume{display:none}.gc-embed-time{font-size:11px}.gc-embed-chrome{padding:22px 8px 6px}
+    .gc-embed-brand{top:8px;left:10px;font-size:11px}.gc-embed-brand .brand-mark{width:20px;height:20px}
+    .gc-embed-center{top:44%;gap:5px}.gc-embed-message{font-size:11px}
+    .gc-embed-settings{bottom:55px;right:8px;padding:10px;gap:7px}
+}
+@container(max-width:440px){
+    .gc-embed-row{flex-wrap:wrap;gap:1px}
+    .gc-embed-time{order:-1;flex-basis:100%;padding:0}
+    .gc-embed-row button{min-width:28px;min-height:30px;padding:3px 4px}
+    .gc-embed-row button.gc-embed-play{min-width:29px;min-height:29px}
+    .gc-embed-settings{bottom:66px}
+}
+
+/* Related title cards on the regular Watch page. The full-screen routes are unchanged. */
+.recommendations-panel{padding:20px;min-width:0;align-self:start}
+.recommendations-heading{margin:0 0 15px}
+.recommendations-heading h2{font-size:22px;line-height:1.15;margin:0;letter-spacing:-.035em}
+.recommendations-list{display:grid;gap:9px;max-height:64vh;overflow:auto;padding:2px 5px 3px 2px;scrollbar-width:thin;scrollbar-color:#4b425f transparent}
+.recommendation-card{position:relative;display:grid;grid-template-columns:minmax(92px,42%) minmax(0,1fr) 12px;align-items:center;gap:12px;padding:7px;border:1px solid #303044;background:#171925;border-radius:9px;transition:background .18s ease,border-color .18s ease}
+.recommendation-card:hover,.recommendation-card:focus-visible{background:#242039;border-color:#9560ee}
+.recommendation-art{width:100%;aspect-ratio:16/9;border-radius:6px;overflow:hidden;background:#222538;display:grid;place-items:center}
+.recommendation-art img{width:100%;height:100%;object-fit:cover;display:block}
+.recommendation-art.poster-fallback img{object-position:center 32%}
+.recommendation-placeholder{font-size:20px;color:#a98bd7}
+.recommendation-info{display:flex;flex-direction:column;min-width:0;gap:5px}
+.recommendation-info strong{font-size:14px;line-height:1.27;font-weight:680;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden;overflow-wrap:anywhere}
+.recommendation-info span{font-size:11px;color:#a7a9bb;line-height:1.2}
+.recommendation-arrow{font-size:21px;color:#a4a0b9;justify-self:center}
+@media(max-width:1100px){.recommendations-list{grid-template-columns:repeat(2,minmax(0,1fr));max-height:none;overflow:visible;padding-right:2px}}
+@media(max-width:610px){.recommendations-panel{padding:15px}.recommendations-list{grid-template-columns:1fr}.recommendation-card{grid-template-columns:minmax(96px,38%) minmax(0,1fr) 12px}.recommendations-heading h2{font-size:20px}}
+
+/* Android phones and WebViews: stable viewport, touch-safe navigation and player chrome. */
+html{width:100%;overflow-x:hidden;-webkit-text-size-adjust:100%;text-size-adjust:100%}
+body{width:100%;overflow-x:hidden;overscroll-behavior-x:none}
+@media(max-width:560px){
+    .top{display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"brand admin" "nav nav" "search search";align-items:center;gap:5px 10px;padding-top:max(9px,env(safe-area-inset-top));padding-left:max(var(--gutter),env(safe-area-inset-left));padding-right:max(var(--gutter),env(safe-area-inset-right));position:sticky;top:0}
+    .brand{grid-area:brand;min-width:0;max-width:100%}.brand>span:last-child{min-width:0;max-width:calc(100vw - 126px);overflow:hidden;text-overflow:ellipsis}
+    .admin-link{grid-area:admin;justify-self:end}.top .spacer{display:none}
+    .nav{grid-area:nav;width:100%;min-width:0;max-width:100%;overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:contain;-webkit-overflow-scrolling:touch;scrollbar-width:none;justify-content:flex-start;flex-wrap:nowrap;padding-bottom:1px}
+    .nav::-webkit-scrollbar{display:none}.nav a{flex:0 0 auto;min-height:42px;display:flex;align-items:center}
+    .search{grid-area:search;width:100%;max-width:none;min-width:0;flex:none}.search input[type=search]{font-size:16px;min-height:42px}
+    .wrap:not(.home-wrap){padding:24px var(--gutter) 44px}.card{max-width:100%;overflow-wrap:anywhere}
+    .hero-home,.hero{height:clamp(370px,58svh,430px)}
+    .btn,.hero .btn{min-height:44px}.pagination .btn{flex:1 1 120px}
+    .player-toolbar{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:end}
+    .player-toolbar .player-setting,.player-toolbar .btn{width:100%;min-width:0}.player-toolbar .check{grid-column:1/-1;margin-bottom:0;min-height:44px;align-items:center}
+}
+@media(max-width:380px){
+    :root{--gutter:12px}.brand{font-size:14px}.brand-mark{width:25px;height:25px}.admin-link{font-size:12px}
+    .nav{gap:17px}.hero-home,.hero{height:390px}.hero h1{font-size:29px}.hero .hero-body,.hero-home .hero-body{padding-left:12px;padding-right:12px}
+}
+.player-only{position:fixed;inset:0;width:100%;max-width:100%;height:100%;min-height:0;overflow:hidden;overscroll-behavior:none;background:#000}
+@supports(height:100dvh){.player-only{height:100dvh}}
+.player-only .wrap,.player-only .standalone-layout,.player-only .playback-area,.player-only .player{width:100%;height:100%;min-height:0;max-width:none}
+.player-only .player video{position:absolute;inset:0;width:100%;height:100%;touch-action:manipulation}
+.player-only .gc-embed-ui{padding-top:env(safe-area-inset-top);padding-left:env(safe-area-inset-left);padding-right:env(safe-area-inset-right)}
+.player-only .gc-embed-chrome{padding-left:max(8px,env(safe-area-inset-left));padding-right:max(8px,env(safe-area-inset-right));padding-bottom:max(8px,env(safe-area-inset-bottom))}
+@media(max-width:560px) and (orientation:portrait){
+    .player-only .gc-embed-row{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:2px;width:100%}
+    .player-only .gc-embed-time{grid-column:1/-1;grid-row:1;padding:0 2px 3px}
+    .player-only .gc-embed-spacer,.player-only .gc-embed-volume{display:none}
+    .player-only .gc-embed-row button{width:100%;min-width:0;min-height:42px;padding:5px 3px;font-size:11px;overflow:hidden;text-overflow:ellipsis}
+    .player-only .gc-embed-row button.gc-embed-play{min-width:0;min-height:42px}
+    .player-only .gc-embed-row button.gc-embed-track-button{padding:5px 2px;font-size:10px}
+    .player-only .gc-embed-chrome{padding-top:30px}
+    .player-only .gc-embed-settings{left:10px;right:10px;bottom:132px;width:auto;max-height:calc(100dvh - 154px);padding:13px}
+}
+@media(max-height:330px) and (orientation:landscape){
+    .player-only .gc-embed-brand{top:max(5px,env(safe-area-inset-top));left:max(8px,env(safe-area-inset-left))}
+    .player-only .gc-embed-chrome{padding-top:17px;padding-bottom:max(4px,env(safe-area-inset-bottom))}
+    .player-only .gc-embed-row button{min-height:32px}.player-only .gc-embed-settings{bottom:51px;max-height:calc(100dvh - 60px)}
+}
+
+/* Center the paused/ready action label and keep its overlay at the video midpoint. */
+#gc-embed-action{display:inline-flex;align-items:center;justify-content:center;align-self:center;box-sizing:border-box;text-align:center;line-height:1;padding:0 22px;min-height:48px;margin:0;white-space:nowrap}
+#gc-embed-center:has(#gc-embed-spinner[hidden]):has(#gc-embed-message[hidden]){top:50%;left:50%;transform:translate(-50%,-50%)}
+#gc-embed-play{display:inline-flex;align-items:center;justify-content:center;position:relative;box-sizing:border-box;flex-shrink:0;line-height:1;padding:0;aspect-ratio:1;width:auto;justify-self:center;color:#fff}
+#gc-embed-play svg{display:block;width:50%;height:50%;max-width:26px;max-height:26px;flex:none;position:absolute;inset:0;margin:auto;pointer-events:none}
+#gc-embed-play[aria-label="Play"] .gc-pause-icon,#gc-embed-play[aria-label="Pause"] .gc-play-icon{display:none}
+
+/* Standalone customer frontend facelift. Admin and embedded playback are excluded. */
+.gc-front{--bg:#09080e;--surface:#15101e;--surface2:#21172e;--line:#352641;--accent:#b88aff;--gutter:clamp(16px,2.8vw,48px);background:var(--bg)!important}
+.gc-front .top{background:#0d0b15;border-bottom:1px solid #32233e;gap:18px;padding:12px var(--gutter)}
+.gc-front .nav{border:0;padding-left:0;gap:8px;min-width:0;overflow-x:auto;scrollbar-width:thin;flex-wrap:nowrap}
+.gc-front .nav a{padding:10px 13px;border-radius:7px;white-space:nowrap;font-size:14px}.gc-front .nav a.active{background:#34204f;color:white}.gc-front .nav a:after{display:none}
+.gc-front .search{background:#21182e;border-color:#3e2c53;border-radius:8px}.gc-front .admin-link{border-color:#352641;color:#b8a8cc}
+.gc-front .hero-home{height:clamp(340px,34vw,560px);min-height:0;background:#17102d}.gc-front .hero-home:after{background:linear-gradient(90deg,#09080ef5 0%,#17102dbb 38%,transparent 85%),linear-gradient(0deg,#09080e 0%,transparent 52%)}
+.gc-front .hero .hero-body{padding:32px var(--gutter) 50px;max-width:68%}.gc-front .hero h1{font-size:clamp(32px,4.3vw,72px);letter-spacing:-.035em}.gc-front .hero p{color:#d1c5df;max-width:570px}.gc-front .hero-watch{background:#8a4bdd;box-shadow:0 0 22px #8a4bdd44}.gc-front .hero .secondary{background:#ffffff16;border:1px solid #ffffff26}
+.gc-front .featured-label{display:block;color:#d3b4ff;font-size:11px;font-weight:750;letter-spacing:2px;margin-bottom:12px}
+.gc-front .hero-pagination{bottom:16px;right:var(--gutter);align-items:center}.gc-front .hero-pagination button{display:grid;place-items:center;width:36px;height:36px;padding:0;line-height:1}.gc-front .hero-pagination .hero-dot{width:22px}
+.gc-front .shelf{margin:0 0 30px;padding:0 var(--gutter)}.gc-front .section-title h2{font-size:clamp(19px,1.7vw,29px)}
+.gc-front .home-wrap .shelf .grid{display:grid;grid-auto-flow:column;grid-template-columns:none;grid-auto-columns:clamp(112px,13vw,205px);gap:14px;overflow-x:auto;padding:5px 3px 14px;scroll-snap-type:x proximity;scrollbar-width:thin;scrollbar-color:#4d3566 transparent}
+.gc-front .home-wrap .poster-card{scroll-snap-align:start}.gc-front .poster-image{border-radius:9px;border:1px solid #ffffff12;box-shadow:0 5px 14px #0005}.gc-front .poster-title{font-size:14px;color:#e7e1ef}.gc-front .home-wrap .poster-year{display:block;color:#91889f;font-size:12px}.gc-front .poster-card:hover .poster-image{box-shadow:0 0 0 2px #b280ff}
+.gc-front .watch-wrap .player{border:1px solid #3c2a4e;border-radius:10px;overflow:hidden}.gc-front .recommendations-panel,.gc-front .watch-wrap .card{background:#15101e;border-color:#352641}.gc-front .recommendation-card{background:#191222;border-color:#3c294f}.gc-front .gc-embed-chrome{background:linear-gradient(transparent,#14101dcc 40%,#09080ef5)}
+@media(max-width:1100px){.gc-front .top{gap:8px 12px}.gc-front .nav{width:100%;justify-content:flex-start}.gc-front .hero .hero-body{max-width:85%}}
+@media(max-width:560px){.gc-front .top{padding:10px var(--gutter)}.gc-front .nav a{font-size:13px;padding:9px 11px}.gc-front .hero-home{height:420px}.gc-front .hero-home:after{background:linear-gradient(0deg,#09080e 0%,#09080edb 35%,transparent 90%)}.gc-front .hero .hero-body{max-width:100%;width:100%;padding:24px var(--gutter) 55px}.gc-front .hero h1{font-size:32px}.gc-front .hero .btn-row{gap:8px}.gc-front .hero .btn{min-width:0;padding:10px 13px;font-size:14px}.gc-front .home-wrap .shelf .grid{grid-auto-columns:125px;gap:10px}.gc-front .hero-pagination{bottom:8px}}
+
+
+/* Standalone admin reconstruction; customer and playback styles are unchanged. */
+.gc-admin{background:#09080e}.gc-admin .admin-wrap{max-width:1550px;padding-top:24px}.gc-admin-shell{display:grid;grid-template-columns:220px minmax(0,1fr);gap:24px;align-items:start}.gc-admin-side{position:sticky;top:90px;background:#15101e;border:1px solid #352641;border-radius:12px;padding:14px;display:flex;flex-direction:column;gap:6px}.gc-admin-kicker{font-size:11px;letter-spacing:1.5px;color:#b88aff;padding:10px}.gc-admin-side a{display:block;padding:12px;border-radius:7px;color:#d6c9e8;text-decoration:none}.gc-admin-side a:hover,.gc-admin-side a:focus-visible{background:#34204f;color:white}.gc-admin-content{min-width:0}.gc-admin-section{scroll-margin-top:110px;margin-bottom:24px}.gc-admin .card{background:#15101e;border:1px solid #352641;border-radius:12px;padding:22px;box-shadow:none;min-width:0}.gc-admin .card h2{font-size:20px;margin-bottom:16px}.gc-admin-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:20px 0}.gc-admin-stats span{display:block;color:#b6a7c9;font-size:13px}.gc-admin-stats strong{display:block;font-size:clamp(19px,2.5vw,30px);color:#d9baff;margin-top:10px;overflow-wrap:anywhere}.gc-admin-addon-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px;align-items:start}.gc-admin .addon-row{overflow-wrap:anywhere}.gc-admin #admin-diagnostics .card{max-height:520px;overflow:auto}.gc-admin .btn{border-radius:7px}.gc-admin .form-grid{gap:16px}.gc-admin .admin-heading{margin-bottom:8px}.gc-admin .admin-heading h1{font-size:30px}.gc-admin .top{background:#100d18;border-bottom:1px solid #352641}.gc-admin .narrow{margin:40px auto}.gc-admin input:not([type=checkbox]):not([type=range]),.gc-admin textarea,.gc-admin select{background:#100c18;border-color:#49345e}.gc-admin .search input[type=search]{background:transparent;border:0}
+@media(max-width:1000px){.gc-admin-shell{grid-template-columns:1fr}.gc-admin-side{position:static;flex-direction:row;overflow:auto;align-items:center}.gc-admin-side a{white-space:nowrap}.gc-admin-kicker{display:none}.gc-admin-addon-grid{grid-template-columns:1fr}}@media(max-width:560px){.gc-admin-stats{grid-template-columns:1fr}.gc-admin .card{padding:16px}.gc-admin .admin-heading h1{font-size:23px}.gc-admin-shell{gap:12px}.gc-admin-section{scroll-margin-top:20px}}
+/* Cinematic controls scale with the video, including the inline watch page. */
+#gc-embed-ui{container-type:size;font-family:Inter,"Segoe UI",Arial,sans-serif;color:white;--edge:3.2%;--ink:#b45bff}
+#gc-embed-ui:before{content:"";position:absolute;inset:0;background:linear-gradient(#01060db5,transparent 24%,transparent 51%,#01060d59 68%,#010409eb 100%);transition:opacity .25s}
+#gc-embed-ui svg{display:block;pointer-events:none;width:100%;height:100%}
+#gc-embed-ui .gc-embed-brand{left:max(var(--edge),env(safe-area-inset-left));right:max(var(--edge),env(safe-area-inset-right));top:max(3.5%,env(safe-area-inset-top));font:700 clamp(12px,1.36cqw,25px)/1.2 "Segoe UI",Arial,sans-serif;gap:1cqw;text-shadow:0 2px 7px #0008}
+.gc-return{display:grid;place-items:center;color:white;pointer-events:auto;border-right:1px solid #ffffff85;padding-right:1.25cqw;margin-left:-.45cqw;margin-right:.6cqw;height:clamp(26px,2.1cqw,44px);width:clamp(36px,3.4cqw,72px)}
+.gc-logo{color:#b55aff;width:clamp(18px,2cqw,40px);aspect-ratio:1;flex:none}
+.gc-word,.gc-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#gc-embed-clock{margin-left:auto;font-weight:400;white-space:nowrap;letter-spacing:0}
+#gc-transport{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);display:flex;align-items:center;gap:clamp(14px,4.2cqw,90px);transition:opacity .24s}
+#gc-transport button,#gc-embed-ui .gc-embed-row button{display:grid;place-items:center;pointer-events:auto;background:none;color:white;margin:0;padding:0;border:0;min-width:0;min-height:0;box-shadow:none;aspect-ratio:1;border-radius:50%;transition:background .16s,transform .16s}
+#gc-transport button{width:clamp(38px,5cqw,108px);padding:.4cqw;filter:drop-shadow(0 2px 5px #0008)}
+#gc-transport #gc-embed-play{width:clamp(54px,8.6cqw,171px);border:1.5px solid #ffffffd9;background:linear-gradient(150deg,#ffffff24,#07101b61),#070b1460;backdrop-filter:blur(13px);box-shadow:inset 0 0 14px #fff1,0 5px 24px #0003;filter:none}
+#gc-transport #gc-embed-play svg{width:39%;height:39%;max-width:none;max-height:none}
+#gc-transport #gc-embed-play[aria-label="Play"] .gc-pause-icon,#gc-transport #gc-embed-play[aria-label="Pause"] .gc-play-icon,#gc-embed-ui #gc-embed-mute[aria-label="Mute"] .silent,#gc-embed-ui #gc-embed-mute[aria-label="Unmute"] .sound{display:none}
+#gc-embed-ui :is(button,a,input):focus-visible{outline:2px solid #cb91ff;outline-offset:2px}
+#gc-transport button:hover,#gc-transport #gc-embed-play:hover,#gc-embed-ui .gc-embed-row button:is(:hover,[aria-expanded=true]){background:#ffffff24;transform:scale(1.06)}
+.gc-now{position:absolute;left:max(var(--edge),env(safe-area-inset-left));right:var(--edge);bottom:max(19%,94px);text-shadow:0 2px 9px #000a;transition:opacity .24s}
+.gc-kicker{text-transform:uppercase;font-size:clamp(10px,1.05cqw,21px);font-weight:650;color:#d4adff;letter-spacing:.33em}
+.gc-title{font-size:clamp(19px,2.65cqw,56px);font-weight:550;letter-spacing:-.024em;line-height:1.18;margin:.55cqw 0}
+.gc-facts{display:flex;align-items:center;gap:.92em;font-size:clamp(11px,1.29cqw,26px)}
+.gc-facts span+span:before{content:"•";margin-right:.92em}
+.gc-facts b{font-size:.78em;border:1px solid #fffc;border-radius:.34em;padding:.16em .46em;font-weight:600}
+#gc-embed-chrome{background:none;padding:0 max(var(--edge),env(safe-area-inset-right)) max(2.4cqh,env(safe-area-inset-bottom)) max(var(--edge),env(safe-area-inset-left))}
+#gc-embed-ui .gc-embed-row{display:flex;flex-wrap:nowrap;gap:clamp(0px,2.35cqw,64px);margin:0 -0.56cqw}
+#gc-embed-ui .gc-embed-row button{width:clamp(33px,3.22cqw,68px);flex:none;padding:0}
+#gc-embed-ui .gc-embed-row button svg{width:66%;height:66%}
+#gc-embed-ui .gc-embed-time{order:0;flex:none;font-weight:500;color:#fafafa;font-size:clamp(11px,1.32cqw,27px);padding:0}
+#gc-embed-ui .gc-embed-spacer{display:block;flex:1}
+#gc-embed-ui input[type=range]{--fill:0%;--buffer:0%;--thumb:clamp(11px,1.3cqw,22px);--bar:linear-gradient(90deg,var(--ink) var(--fill),#ffffffbf var(--fill) var(--buffer),#fff4 var(--buffer));appearance:none;-webkit-appearance:none;cursor:pointer;border:none;border-radius:0;box-shadow:none;height:clamp(24px,2.65cqw,54px);background:transparent;padding:0;margin:0;min-width:0}
+#gc-embed-ui #gc-embed-progress{margin:0 0 .35cqw}
+#gc-embed-ui #gc-embed-volume{display:block;width:9.2cqw;--thumb:clamp(9px,1cqw,17px);margin-left:-1.3cqw}
+#gc-embed-ui input[type=range]::-webkit-slider-runnable-track{background:var(--bar);height:clamp(3px,.34cqw,7px);border-radius:10px}
+#gc-embed-ui input[type=range]::-webkit-slider-thumb{appearance:none;background:white;border-radius:50%;width:var(--thumb);height:var(--thumb);margin-top:calc((clamp(3px,.34cqw,7px) - var(--thumb))/2);box-shadow:0 1px 5px #0005}
+#gc-embed-ui input[type=range]::-moz-range-track{background:var(--bar);height:clamp(3px,.34cqw,7px);border-radius:10px}
+#gc-embed-ui input[type=range]::-moz-range-thumb{background:white;border:0;border-radius:50%;width:var(--thumb);height:var(--thumb)}
+#gc-embed-settings{left:auto;right:var(--edge);bottom:clamp(48px,7cqw,136px);width:min(340px,94cqw);max-height:calc(96cqh - clamp(48px,7cqw,136px));border:1px solid #fff3;background:#090e19eb;backdrop-filter:blur(22px);border-radius:16px;z-index:5}
+#gc-embed-settings button:hover{background:#ffffff1f}
+#gc-embed-external-row{min-width:0}
+.gc-controls-hidden #gc-embed-ui :is(.gc-now,#gc-transport),.gc-controls-hidden #gc-embed-ui:before,#gc-embed-ui.gc-menu :is(.gc-now,#gc-transport),#gc-embed-ui.gc-busy .gc-now{opacity:0}
+.gc-controls-hidden #gc-embed-ui :is(.gc-return,button,input),#gc-embed-ui.gc-menu #gc-transport button{pointer-events:none}
+#gc-embed-ui.gc-menu #gc-transport{visibility:hidden}
+@container (max-width:850px){
+ #gc-embed-ui .gc-embed-row{gap:1.1cqw}
+ #gc-embed-ui #gc-embed-volume{margin-left:0}
+}
+@container (max-width:600px){
+ #gc-embed-ui .gc-embed-row{gap:0;justify-content:space-between}
+ #gc-embed-ui #gc-embed-volume,#gc-embed-ui .gc-embed-spacer{display:none}
+ #gc-embed-ui .gc-embed-time{position:absolute;right:var(--edge);bottom:calc(100% + 3px)}
+ #gc-embed-ui .gc-embed-row button{width:min(10cqw,40px)}
+ .gc-now{bottom:max(20%,93px)}
+}
+@container (max-height:370px){
+ .gc-kicker{display:none}.gc-now{bottom:76px}
+ #gc-embed-chrome{padding-bottom:3px}
+ #gc-embed-ui .gc-embed-brand{top:2%}
+ #gc-embed-settings{gap:6px;padding:9px}
+}
+@container (max-height:310px){
+ .gc-facts{display:none}.gc-title{font-size:15px;margin:0}.gc-now{bottom:67px;right:36%}
+ #gc-embed-center{gap:2px;top:43%}
+ #gc-embed-center .gc-embed-spinner{width:62px}
+}
+@container (max-height:235px){.gc-now{display:none}#gc-embed-center .gc-embed-message{font-size:10px}}
+@media(prefers-reduced-motion:reduce){#gc-embed-ui *{transition:none!important}}
+body.player-only main.wrap.watch-wrap{padding:0;margin:0}
+#gc-embed-ui .gc-embed-row{width:auto}
+@container (max-height:260px){
+ #gc-embed-ui .gc-embed-row button{width:min(10cqw,33px)}
+ #gc-embed-ui input[type=range]{height:18px}
+ #gc-embed-ui #gc-embed-progress{margin:0}
+ #gc-embed-ui .gc-embed-time{bottom:calc(100% + 1px)}
+ #gc-transport #gc-embed-play{width:clamp(40px,23cqh,54px)}
+}
+@container (max-height:190px){
+ #gc-embed-ui .gc-embed-row button{width:min(10cqw,28px)}
+ #gc-embed-ui .gc-embed-time{display:none}
+}
+
+.gc-summary{display:none}
+.gc-shell{--gutter:clamp(18px,3.3vw,84px);--navh:clamp(70px,5vw,94px);background:#07080c;color:#fff;font-family:"Segoe UI",Arial,sans-serif}
+.gc-shell .top{position:sticky;top:0;display:flex;align-items:center;flex-wrap:nowrap;height:var(--navh);gap:2.7vw;z-index:30;padding:0 var(--gutter);background:linear-gradient(#05070cdb,transparent);border:none;transition:background .25s}
+.gc-shell .top.scrolled{background:#08090fef;backdrop-filter:blur(18px)}
+.gc-shell .brand{font:800 clamp(16px,1.52vw,30px)/1 "Segoe UI",Arial,sans-serif;letter-spacing:-.025em;gap:.7em;white-space:nowrap}
+.gc-shell .brand-mark{width:1.37em;height:1.37em}
+.gc-shell .nav{flex:0 1 auto;width:auto;gap:2.4vw;scrollbar-width:none}
+.gc-shell .nav a{font-size:clamp(14px,1.2vw,21px);padding:12px 0;border-radius:0;color:#e5e5ed}
+.gc-shell .nav a.active{background:none}
+.gc-shell .nav a:after{display:block;bottom:1px}
+.gc-shell .nav a:is(.active,:hover):after{background:#b973ff}
+.gc-shell .top details{position:relative;flex:none}
+.gc-shell .top summary{display:flex;align-items:center;gap:10px;list-style:none;font-size:clamp(15px,1.17vw,21px);cursor:pointer}
+.gc-shell .top summary::-webkit-details-marker{display:none}
+.gc-profile summary span{display:grid;place-items:center;background:linear-gradient(140deg,#7233bf,#ba90ef);box-shadow:inset 0 0 0 1px #ffffff40;width:2.15em;height:2.15em;font-weight:650;border-radius:50%}
+.gc-profile div,.gc-shell .gc-find .search{position:absolute;top:calc(100% + 14px);right:0;background:#141420fa;border:1px solid #ffffff2e;border-radius:12px;box-shadow:0 12px 30px #0006}
+.gc-shell .gc-find .search{width:min(355px,70vw);display:flex}
+.gc-profile div{display:grid;width:180px;padding:6px}
+.gc-profile a{padding:12px;border-radius:7px}
+.gc-profile a:hover,.gc-profile a:focus-visible{background:#ffffff17}
+.gc-shell .home-wrap{margin:0;padding:0;max-width:none;width:100%}
+.gc-shell #gc-home-hero:first-child{margin-top:calc(-1 * var(--navh))}
+.gc-shell #gc-home-hero{margin-bottom:0}
+.gc-shell .hero-home{height:clamp(475px,33vw,735px);border:none;display:flex;align-items:center;padding:0;margin:0;background:#07080c}
+.gc-shell .hero-home .hero-art{object-position:58% 38%;height:100%;width:100%}
+.gc-shell .hero-home:after{background:linear-gradient(90deg,#07080cf7 0%,#07080cbb 23%,#07080c40 51%,transparent 79%),linear-gradient(0deg,#07080c 0%,#07080c66 14%,transparent 45%)}
+.gc-shell .hero-home .hero-body{padding:var(--navh) var(--gutter) 3.3vw;width:62%;max-width:none;min-width:0}
+.gc-shell .featured-label{display:flex;align-items:center;gap:14px;color:#cc95ff;font-size:clamp(11px,.94vw,18px);letter-spacing:.25em;font-weight:600}
+.gc-shell .featured-label:before{content:"";width:2em;height:2px;background:#bc70ff}
+.gc-home .hero h1{font:750 clamp(38px,3.72vw,76px)/1.02 "Segoe UI",Arial,sans-serif;letter-spacing:-.035em;overflow-wrap:anywhere;text-wrap:balance}
+.gc-home .hero h1.gc-wordmark{display:block;width:min(37vw,600px);height:clamp(78px,7vw,142px)}
+.gc-wordmark img{display:block;width:100%;height:100%;object-fit:contain;object-position:left center;filter:drop-shadow(0 2px 6px #0008)}
+.gc-home .hero p{color:#eeeef4;max-width:32em;line-height:1.42;font-size:clamp(15px,1.17vw,23px);display:-webkit-box;-webkit-box-orient:vertical;overflow:hidden}
+.gc-home .hero .btn-row{display:flex;align-items:center;gap:1.3vw;flex-wrap:nowrap}
+.gc-home .hero .btn{min-height:clamp(44px,3.15vw,65px);font-size:clamp(15px,1.2vw,22px);padding:0 1.7em;white-space:nowrap}
+.gc-home .hero-watch{background:linear-gradient(110deg,#8636ff,#a044fd);min-width:0;border:none}
+.gc-home .hero .secondary{border-color:#ffffff55;backdrop-filter:blur(12px);background:#ffffff17}
+.gc-home .hero .hero-info{display:grid;place-items:center;min-width:0;padding:0;min-height:0;width:1.7em;height:1.7em;background:transparent;border:2px solid white;border-radius:50%;font:600 clamp(20px,1.4vw,28px)/1 Georgia,serif}
+.gc-home .hero .btn:hover{filter:brightness(1.2);box-shadow:0 0 0 2px #fff9}
+.gc-shell .hero-pagination{bottom:15%;font-variant-numeric:tabular-nums;gap:8px;font-size:clamp(14px,1.17vw,22px)}
+.gc-shell .hero-pagination button{font:300 32px/1 Arial;padding-bottom:4px}
+.gc-shell .shelf{margin:0 0 clamp(22px,2.1vw,50px)}
+.gc-shell .shelf .section-title{margin:0 0 12px;display:flex;align-items:center;justify-content:space-between}
+.gc-shell .section-title h2{font:650 clamp(20px,1.8vw,36px)/1.25 "Segoe UI",Arial,sans-serif;letter-spacing:-.025em}
+.gc-shell .view-all{background:transparent;border:0;min-height:0;padding:5px 0;color:#c98bff;font:500 clamp(14px,1vw,19px)/1.2 "Segoe UI",Arial,sans-serif;white-space:nowrap}
+.gc-shell .home-wrap .shelf .grid{gap:1vw;grid-auto-columns:calc((100% - 6vw)/7);scroll-snap-type:x proximity;padding:2px 0 6px;scrollbar-width:thin;scrollbar-color:#ffffff18 transparent}
+.gc-shell .grid>*{scroll-snap-align:start;min-width:0}
+.gc-shell .poster-image,.gc-still{position:relative;border-radius:10px;overflow:hidden;background:linear-gradient(145deg,#282339,#11121c)}
+.gc-shell .poster-image img,.gc-still img{display:block;width:100%;height:100%;object-fit:cover;transition:transform .32s}
+.gc-shell .poster-card:is(:hover,:focus-visible) img,.gc-continue:is(:hover,:focus-visible) img{transform:scale(1.055)}
+.gc-shell .gc-summary{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:5;overflow:hidden;position:absolute;inset:auto 0 0;padding:12px;background:#090914e8;line-height:1.4;font-size:14px;opacity:0;transition:opacity .2s;pointer-events:none}
+.gc-shell .poster-card:is(:hover,:focus-visible) .gc-summary{opacity:1}
+#gc-resume .grid{grid-auto-columns:calc((100% - 3vw)/4)}
+#gc-resume .expanded{grid-auto-flow:row;grid-template-columns:repeat(4,minmax(0,1fr))}
+.gc-item{position:relative}
+.gc-continue{display:block}
+.gc-still{aspect-ratio:1.97}
+.gc-still:after{content:"";position:absolute;inset:0;background:linear-gradient(transparent 54%,#030409b0)}
+.gc-go,.gc-remove{position:absolute;display:grid;place-items:center;width:clamp(28px,2.25vw,46px);aspect-ratio:1;border-radius:50%;border:1px solid #fff9;background:#08081088;color:white;z-index:2}
+.gc-go{left:3%;bottom:11%;padding-left:3px;font-size:clamp(11px,.95vw,18px)}
+.gc-remove{right:8px;top:8px;appearance:none;padding:0;line-height:0;opacity:0;transition:opacity .15s}
+.gc-remove::before,.gc-remove::after{content:"";position:absolute;left:50%;top:50%;width:52%;height:2px;border-radius:2px;background:currentColor;transform:translate(-50%,-50%) rotate(45deg);pointer-events:none}
+.gc-remove::after{transform:translate(-50%,-50%) rotate(-45deg)}
+.gc-item:is(:hover,:focus-within) .gc-remove{opacity:1}
+.gc-still progress{position:absolute;bottom:4%;left:3%;width:94%;height:4px;border:0;border-radius:8px;overflow:hidden;appearance:none;background:#ffffff50;z-index:2}
+.gc-still progress::-webkit-progress-bar{background:transparent}
+.gc-still progress::-webkit-progress-value{background:#b85bff}
+.gc-still progress::-moz-progress-bar{background:#b85bff}
+.gc-continue strong,.gc-continue small{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1.25}
+.gc-continue strong{font-size:clamp(16px,1.27vw,26px);margin:8px 0 3px}
+.gc-continue small{font-size:clamp(13px,1.05vw,20px);color:#b9bac4}
+.gc-shell [hidden]{display:none!important}
+.gc-fetch:empty{height:1px}
+@media(hover:none){.gc-remove{opacity:1}}
+@media(max-width:1100px){
+.gc-shell{--navh:98px}.gc-shell .top{display:grid;grid-template-columns:1fr auto auto;grid-template-rows:52px 40px;gap:0 20px}
+.gc-shell .spacer{display:none}.gc-shell .nav{grid-row:2;grid-column:1/-1;width:100%;gap:24px}
+.gc-shell .hero-home .hero-body{width:80%}
+.gc-shell .home-wrap .shelf .grid{grid-auto-columns:19%}
+#gc-resume .grid{grid-auto-columns:32%}
+#gc-resume .expanded{grid-template-columns:repeat(3,minmax(0,1fr))}
+.gc-shell .gc-find,.gc-shell .gc-profile{z-index:2}
+}
+@media(max-width:720px){
+.gc-shell .hero-home{height:535px;align-items:flex-end}
+.gc-shell .hero-home:after{background:linear-gradient(0deg,#07080c 0%,#07080cde 29%,#07080c33 70%,#08091180)}
+.gc-shell .hero-home .hero-body{width:100%;max-width:none;padding:0 var(--gutter) 55px}
+.gc-home .hero h1{font-size:clamp(28px,7.2vw,42px)}
+.gc-home .hero h1.gc-wordmark{width:65vw;height:74px}
+.gc-home .hero .btn{display:inline-flex;font-size:14px;min-height:42px;padding:0 16px}
+.gc-home .hero .hero-info{display:grid;font-size:19px;padding:0;min-height:0}
+.gc-home .hero .btn-row{gap:12px}
+.gc-home .hero p{font-size:14px;margin-bottom:16px}
+.gc-shell .hero-pagination{bottom:10px;right:var(--gutter)}
+.gc-shell .hero-home .hero-art{object-position:63% 30%}
+.gc-shell .home-wrap .shelf .grid{grid-auto-columns:29%;gap:10px}
+#gc-resume .grid{grid-auto-columns:61%}
+#gc-resume .expanded{grid-template-columns:repeat(2,minmax(0,1fr))}
+.gc-shell .gc-find summary span+span{display:none}
+.gc-shell .gc-find .search{position:fixed;top:54px;right:var(--gutter);width:calc(100vw - 2 * var(--gutter))}
+.gc-shell .brand{font-size:clamp(13px,3.8vw,18px);min-width:0}
+.gc-shell .brand span:last-child{overflow:hidden;text-overflow:ellipsis}
+.gc-shell .top{column-gap:12px}.gc-shell .nav a{font-size:13px}
+.gc-shell .title-meta{flex-wrap:wrap;gap:6px;font-size:13px}
+}
+@media(prefers-reduced-motion:reduce){.gc-shell *{transition:none!important}}
+.gc-home .hero-watch span,.gc-go{font-size:0}
+.gc-home .hero-watch span:before,.gc-go:before{content:"";display:block;width:15px;height:17px;background:currentColor;clip-path:polygon(4% 0,100% 50%,4% 100%)}
+.gc-go:before{width:40%;height:47%}
+.gc-home .hero-watch span{display:grid;place-items:center}
+.gc-shell .gc-continue small{overflow:hidden;text-overflow:ellipsis}
+.gc-shell .hero-home h1.gc-wordmark{margin:0 0 14px}
+.gc-shell .gc-still .gc-go{font-size:0}
+@media(max-width:360px){.gc-home .hero .btn:not(.hero-info){padding:0 10px}.gc-home .hero .btn-row{gap:9px}}
+.gc-shell .gc-go{display:flex;align-items:center;justify-content:center;padding:0}.gc-shell .gc-go:before{width:38%;height:43%;margin-left:9%}
+
+/* Shared catalog, detail, library, playback and control center surfaces. */
+.gc-shell{--sans:"Segoe UI",Arial,sans-serif;--accent:#bd83ff;--accent2:#8b3df0;--line:#ffffff1c;--muted:#b7b5c5}
+.gc-shell:not(.gc-home){background:radial-gradient(ellipse 72% 370px at 22% 0,#25163788,transparent),#07080c;min-height:100dvh}
+.gc-shell .top{border-bottom:1px solid transparent}
+.gc-shell .top.scrolled{border-bottom-color:#ffffff12}
+.gc-shell .top .brand{min-width:0;flex:0 0 auto;max-width:34vw}
+.gc-shell .brand span:last-child{overflow:hidden;text-overflow:ellipsis}
+.gc-shell .top .nav{min-width:0;flex-wrap:nowrap;justify-content:flex-start;overflow-x:auto;border:0;padding:0}
+.gc-shell .top .nav a{white-space:nowrap;flex:none}
+.gc-admin .gc-profile summary span{outline:2px solid #dabbff;outline-offset:3px}
+.gc-shell .gc-find .search input{border:none;background:none;color:white}
+.gc-shell .top .search-icon{background:none}
+.gc-shell .wrap:not(.home-wrap){padding:clamp(18px,2.2vw,46px) var(--gutter) 64px;width:100%;max-width:1900px;margin:auto}
+.gc-shell .wrap :is(h1,h2,h3){font-family:var(--sans);letter-spacing:-.025em;overflow-wrap:anywhere}
+.gc-shell .catalog-title,.gc-inner .watch-wrap .section-title{margin:6px 0 26px;gap:14px;align-items:center}
+.gc-shell .catalog-title h1,.gc-admin .admin-heading h1,.gc-inner #gc-watch-title{font-size:clamp(26px,2.55vw,52px);font-weight:680;color:white;margin:0;line-height:1.14}
+.gc-shell .catalog-title h1:before,.gc-inner #gc-watch-title:before{content:"";display:block;height:3px;width:45px;margin-bottom:14px;background:linear-gradient(90deg,#8e3afd,#d69fff);border-radius:4px}
+.gc-shell .wrap:not(.home-wrap) :is(.card,.catalog-filter,.catalog-group){border:1px solid var(--line);background:linear-gradient(128deg,#171621,#101018);border-radius:16px;box-shadow:0 8px 28px #0002}
+.gc-inner .catalog-group,.gc-inner .catalog-filter{padding:clamp(15px,1.6vw,28px);margin-bottom:22px}
+.gc-inner .catalog-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(165px,100%),1fr));gap:26px 16px}
+.gc-inner .poster-card{min-width:0}.gc-inner .poster-title{font-size:clamp(15px,1.08vw,21px);font-weight:600;color:white}
+.gc-inner .poster-year,.gc-shell .muted,.gc-shell .help{color:#b9b6c7}
+.gc-shell .wrap:not(.home-wrap) .btn{background:linear-gradient(115deg,#8033ea,#9b44fa);border:1px solid #b376ff66;border-radius:9px;color:white;min-height:42px;transition:filter .18s,border-color .18s;white-space:normal;text-align:center}
+.gc-shell .wrap:not(.home-wrap) .btn.secondary{border-color:#ffffff30;background:#ffffff0e}
+.gc-shell .wrap:not(.home-wrap) .btn.danger{background:#4e202f;border-color:#ff779055;color:#ffd9e3}
+.gc-shell .wrap:not(.home-wrap) .btn:hover{filter:brightness(1.17);border-color:#c69aff}
+.gc-shell .wrap .btn-row{flex-wrap:wrap}
+.gc-inner .wrap.detail-wrap{max-width:none;padding-top:0}
+.gc-inner .detail-wrap .gc-feature{height:auto;margin:0 calc(-1 * var(--gutter)) 28px;border:0;border-radius:0;min-height:clamp(410px,34vw,690px);background:#07080c}
+.gc-inner .detail-wrap .gc-feature:first-child{margin-top:calc(-1 * var(--navh))}
+.gc-inner .gc-feature .hero-art{width:100%;height:100%;object-position:center 36%}
+.gc-inner .detail-wrap .gc-feature:after{background:linear-gradient(90deg,#07080cf5,#07080cc9 34%,transparent 87%),linear-gradient(0deg,#07080c,transparent 46%)}
+.gc-inner .gc-feature .hero-body{padding:calc(var(--navh) + 32px) var(--gutter) 35px;max-width:min(850px,72%);width:100%}
+.gc-inner .gc-feature h1{font-size:clamp(34px,4vw,74px);line-height:1.02}
+.gc-inner .gc-feature p{font-size:clamp(15px,1.14vw,20px);color:#e1dfeb;line-height:1.55}
+.gc-label,.gc-admin .gc-admin-kicker{display:flex;align-items:center;gap:10px;text-transform:uppercase;color:#cea1ff;font-size:11px;font-weight:700;letter-spacing:.19em;margin-bottom:12px}
+.gc-label:before,.gc-admin-kicker:before{content:"";width:22px;height:2px;background:#bb72ff}
+.gc-triangle{width:13px;height:15px;background:white;clip-path:polygon(0 0,100% 50%,0 100%)}
+.gc-inner .episode{border-color:#ffffff14;border-radius:10px;transition:background .15s}
+.gc-inner .episode:hover,.gc-inner .episode.is-selected{background:#a678ff10}
+.gc-inner .watch-wrap .player{border-radius:15px;border:1px solid #ffffff1a}
+.gc-inner .recommendation-card:hover{background:#ffffff0d}
+.gc-shell .footer{border-color:#ffffff13;background:transparent;color:#aaa6b7}
+.gc-admin .wrap.admin-wrap{max-width:1600px}
+.gc-admin-shell{grid-template-columns:235px minmax(0,1fr);gap:clamp(20px,2.3vw,42px)}
+.gc-admin .gc-admin-side{top:calc(var(--navh) + 18px);padding:12px;background:#101019e8;backdrop-filter:blur(20px);border:1px solid #ffffff15;border-radius:17px;max-height:calc(100dvh - var(--navh) - 36px);overflow:auto}
+.gc-admin .gc-admin-side a{font:500 15px/1.35 var(--sans);padding:13px 15px;color:#c8c6d4;border-radius:9px}
+.gc-admin-side a[aria-current]{box-shadow:inset 3px 0 #bf7aff;background:linear-gradient(90deg,#994afa40,#9147df14);color:#fff!important}
+.gc-admin .gc-admin-side a:last-child{border-top:1px solid #ffffff14;color:#d3afff}
+.gc-admin .gc-admin-section{scroll-margin-top:calc(var(--navh) + 20px)}
+.gc-admin .admin-heading{display:flex;justify-content:space-between;gap:12px;align-items:center;flex-wrap:wrap}
+.gc-admin .gc-admin-stats{gap:15px;margin:24px 0 0}
+.gc-admin .gc-admin-stats .card{background:radial-gradient(ellipse 100% 170% at 105% -55%,#9344f951,transparent),#14131e;padding:clamp(15px,1.7vw,29px)}
+.gc-admin .gc-admin-stats span{color:#cecad9;font-weight:500;font-size:14px}
+.gc-admin .gc-admin-stats strong{color:white;font-weight:650;letter-spacing:-.025em;font-variant-numeric:tabular-nums}
+.gc-admin .card{padding:clamp(18px,2vw,34px);overflow-wrap:anywhere}
+.gc-admin .card h2{font-size:clamp(20px,1.45vw,27px);font-weight:650;margin:0 0 20px;color:white}
+.gc-admin .narrow{max-width:510px;margin:6vh auto}
+.gc-admin .field,.gc-inner .catalog-filter .field{color:#e6e3ee;font-weight:550;min-width:0}
+.gc-shell .wrap .field :is(input,select,textarea),.gc-admin .wrap textarea{background:#0b0b12;color:white;border:1px solid #393546;border-radius:9px;padding:12px 13px;min-width:0;max-width:100%;min-height:43px}
+.gc-shell .wrap .field :is(input,select,textarea):focus{outline:2px solid #b475ff;border-color:transparent}
+.gc-admin input[type=checkbox]{accent-color:#a758ff}
+.gc-admin .help,.gc-admin .check,.gc-admin .card p{line-height:1.55;font-weight:400}
+.gc-admin .addon-row{border-color:#ffffff14;flex-wrap:wrap;gap:12px}
+.gc-admin .addon-row>*{min-width:0}
+.gc-admin .form-actions{margin-top:19px}
+@media(max-width:1100px){
+ .gc-shell .top .brand{max-width:100%}
+ .gc-admin-shell{grid-template-columns:minmax(0,1fr);gap:18px}
+ .gc-admin .gc-admin-side{position:sticky;top:var(--navh);z-index:8;flex-direction:row;overflow:auto;scrollbar-width:none;max-height:none;border-radius:12px;padding:6px}
+ .gc-admin .gc-admin-side a{white-space:nowrap;font-size:14px;padding:10px 12px}
+ .gc-admin .gc-admin-kicker{display:none}
+ .gc-admin .gc-admin-section{scroll-margin-top:calc(var(--navh) + 70px)}
+ .gc-admin-addon-grid{grid-template-columns:minmax(0,1fr)}
+}
+@media(max-width:720px){
+ .gc-shell .top{grid-template-columns:minmax(0,1fr) auto auto}
+ .gc-inner .catalog-grid{grid-template-columns:repeat(3,minmax(0,1fr));gap:18px 10px}
+ .gc-inner .gc-feature .hero-body{max-width:none;padding-top:230px}
+ .gc-inner .detail-wrap .gc-feature:after{background:linear-gradient(0deg,#07080c 0%,#07080cec 48%,#07080c26 84%,#07080c93)}
+ .gc-inner .gc-feature .hero-art{height:335px;mask-image:linear-gradient(black 54%,transparent)}
+ .gc-admin .gc-admin-stats{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+ .gc-admin .gc-admin-stats .card:last-child{grid-column:1/-1;display:flex;align-items:center;justify-content:space-between}
+ .gc-admin .gc-admin-stats strong{font-size:23px;margin-top:6px}
+ .gc-admin .gc-admin-stats .card:last-child strong{font-size:18px;margin:0}
+ .gc-admin .gc-admin-stats .card{margin:0;padding:14px}
+ .gc-admin .form-grid{grid-template-columns:minmax(0,1fr)}
+ .gc-admin .form-grid>*{min-width:0}
+ .gc-shell .wrap .btn-row{gap:8px}
+}
+@media(max-width:480px){.gc-inner .catalog-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+</style>
+</head>
+<body class="<?=$playerOnly?'player-only':($view==='admin'?'gc-shell gc-admin':($isHome?'gc-shell gc-front gc-home':'gc-shell gc-front gc-inner'))?>">
+<?php if(!$playerOnly):?>
+<header class="top">
+    <a class="brand" href="<?=gv_link()?>"><span class="brand-mark" aria-hidden="true"></span><span><?=gv_e($site)?></span></a>
+    <nav class="nav" aria-label="Catalog">
+        <a class="<?=$isHome?'active':''?>" href="<?=gv_link()?>" <?=$isHome?'aria-current="page"':''?>>Home</a>
+        <a class="<?=!$isHome&&!$multiSearch&&$view==='catalog'&&$type==='movie'?'active':''?>" href="<?=gv_link(['type'=>'movie'])?>">Movies</a>
+        <a class="<?=!$isHome&&!$multiSearch&&$view==='catalog'&&$type==='tv'?'active':''?>" href="<?=gv_link(['type'=>'tv'])?>">Series</a>
+        <?php foreach($menuAddons as $menu):?><a class="<?=$catalogAddonId===(int)$menu['id']&&in_array($view,['catalogs','addon_catalog','addon_title','watch'],true)?'active':''?>" href="<?=gv_link(['view'=>'catalogs','addon'=>(int)$menu['id']])?>"><?=gv_e($menu['menu_name'])?></a><?php endforeach;?>
+        <a class="<?=$view==='list'?'active':''?>" href="<?=gv_link(['view'=>'list'])?>">My List</a>
+    </nav>
+    <div class="spacer"></div>
+    <details class="gc-find"><summary aria-label="Search titles"><span class="search-icon"></span><span>Search</span></summary>
+        <form class="search" method="get" action="<?=gv_link()?>"><button class="search-icon" type="submit" aria-label="Submit search"></button><input type="search" name="q" aria-label="Search titles and people" placeholder="Search titles and people" value="<?=gv_e($q)?>" maxlength="140" required></form>
+    </details>
+    <details class="gc-profile"><summary aria-label="Profile menu"><span><?=gv_e(preg_match('/^./u',$site,$initial)?$initial[0]:'G')?></span><svg width="17" height="12" viewBox="0 0 18 12" aria-hidden="true"><path d="m2 2 7 7 7-7" fill="none" stroke="currentColor" stroke-width="2"/></svg></summary>
+        <div><a href="<?=gv_link(['view'=>'list'])?>">My List</a><a href="<?=gv_link(['view'=>'admin'])?>">Admin</a></div>
+    </details>
+</header>
+<?php endif;?>
+<main class="wrap <?=$isHome?'home-wrap':''?> <?=$view==='admin'?'admin-wrap':''?> <?=$view==='title'?'detail-wrap':''?> <?=$view==='watch'?'watch-wrap':''?>">
+<?php if(is_array($flash)):?><div class="alert <?=$flash['error']?'error':'ok'?>" role="status"><?=gv_e($flash['text'])?></div><?php endif;?>
+<?php if($error!==''):?><div class="alert error" role="alert"><?=gv_e($error)?></div><?php endif;?>
+
+<?php if($view==='admin'): ?>
+    <?php if(!$installed):?>
+    <div class="narrow card">
+        <div class="gc-label">Control center</div><h2>First-run setup</h2><p class="muted">The private SQLite database has been created. No database server is needed.</p>
+        <p class="help">Create your administrator password now. After setup you will be taken to Admin to add your TMDB key and Stremio manifests.</p>
+        <?php if($setupToken===null):?><p class="warning small">Complete setup immediately after uploading. The first visitor who completes this form becomes the administrator.</p><?php else:?><p class="help">Your hosting environment requires its configured setup token.</p><?php endif;?>
+        <?php if(!gv_https()&&!gv_local()):?><p class="warning">Open this page over HTTPS to finish setup.</p><?php endif;?>
+        <form method="post"><input type="hidden" name="csrf" value="<?=gv_csrf()?>"><input type="hidden" name="action" value="setup">
+            <div class="form-grid"><?php if($setupToken!==null):?><label class="field wide">Setup token<input type="password" name="setup_token" required autocomplete="off"></label><?php endif;?><label class="field wide">Administrator password<input type="password" name="password" required minlength="12" maxlength="72" autocomplete="new-password"></label><label class="field wide">Confirm password<input type="password" name="confirm_password" required minlength="12" maxlength="72" autocomplete="new-password"></label></div>
+            <div class="form-actions"><button class="btn" type="submit">Create administrator</button></div>
+        </form>
+    </div>
+    <?php elseif(!$admin):?>
+    <div class="narrow card"><div class="gc-label">Control center</div><h2>Administrator sign-in</h2><p class="muted">Enter the password created during setup.</p>
+    <?php if(!gv_https()&&!gv_local()):?><p class="warning">Sign in using HTTPS.</p><?php endif;?>
+    <form method="post"><input type="hidden" name="csrf" value="<?=gv_csrf()?>"><input type="hidden" name="action" value="login"><label class="field">Password<input type="password" name="password" autocomplete="current-password" required></label><div class="form-actions"><button class="btn">Sign in</button></div></form></div>
+    <?php else:?>
+<div class="gc-admin-shell"><aside class="gc-admin-side" aria-label="Admin sections"><div class="gc-admin-kicker">CONTROL CENTER</div><a href="#admin-overview">Overview</a><a href="#admin-settings">Catalog &amp; playback</a><a href="#admin-addons">Add-ons</a><a href="#admin-export">M3U export</a><a href="#admin-diagnostics">Diagnostics</a><a href="#admin-security">Security</a><a href="<?=gv_link()?>">Return to website</a></aside><div class="gc-admin-content">
+<section id="admin-overview" class="gc-admin-section"><div class="admin-heading"><div><div class="gc-label">Administration</div><h1>Dashboard</h1></div><form method="post" class="mini"><input type="hidden" name="csrf" value="<?=gv_csrf()?>"><input type="hidden" name="action" value="logout"><button class="btn secondary" type="submit">Sign out</button></form></div>
+<p class="muted">Manage your standalone VOD website, providers and local library.</p><div class="gc-admin-stats"><div class="card"><span>Cached entries</span><strong><?= (int)$db->query("SELECT COUNT(*) FROM vod_export_index i WHERE i.addon_id=0 OR EXISTS (SELECT 1 FROM addons a WHERE a.id=i.addon_id AND a.enabled=1)")->fetchColumn() ?></strong></div><div class="card"><span>Enabled add-ons</span><strong><?=count(array_filter($allAddons,static fn($a)=>(int)$a['enabled']===1))?></strong></div><div class="card"><span>TMDB credential</span><strong><?=$configured?'Saved':'Not set'?></strong></div></div></section>
+<section id="admin-settings" class="gc-admin-section">        <section class="card">
+        <h2>Catalog &amp; playback</h2>
+        <form method="post"><input type="hidden" name="csrf" value="<?=gv_csrf()?>"><input type="hidden" name="action" value="settings">
+        <div class="form-grid">
+            <label class="field wide">Site name<input name="site_name" maxlength="80" required value="<?=gv_e($site)?>"></label>
+            <label class="field wide">TMDB API key or Read Access Token<input type="password" name="tmdb_key" maxlength="2048" autocomplete="new-password" placeholder="<?=$configured?'Credential saved — leave blank to keep':'Enter TMDB credential'?>"><span class="help">Verified against TMDB when changed. Never sent to the browser.</span></label>
+            <label class="field">Metadata language<input name="language" required pattern="[a-z]{2,3}(-[A-Z]{2})?" value="<?=gv_e(gv_get($db,'language','en-US'))?>"></label>
+            <label class="field">Quality tiebreaker<select name="quality"><?php foreach(['auto'=>'Smallest file first','720'=>'720p','1080'=>'1080p','2160'=>'2160p'] as $k=>$v):?><option value="<?=gv_e($k)?>" <?=(string)$k===gv_get($db,'quality','auto')?'selected':''?>><?=gv_e($v)?></option><?php endforeach;?></select></label>
+        </div>
+        <label class="check"><input type="checkbox" name="clear_tmdb" value="1">Remove saved TMDB credential</label>
+        <p class="help">Playback is public. Only the administrator needs to sign in.</p>
+        <label class="check"><input type="checkbox" name="distribution_rights" value="1" required>I have permission to make these sources available to public viewers, including any required metadata and media licensing.</label>
+        <p class="help">Playback uses compatible HTTPS stream URLs returned by your configured add-ons. Signed media URLs are visible to the viewer's browser; add-on configuration credentials stay on the server.</p>
+        <div class="form-actions"><button type="submit" class="btn">Save settings</button></div></form>
+        </section>
+</section><section id="admin-addons" class="gc-admin-section"><div class="gc-admin-addon-grid">        <section class="card">
+        <h2><?=$editing?'Edit add-on':'Add Stremio add-on'?></h2>
+        <form method="post"><input type="hidden" name="csrf" value="<?=gv_csrf()?>"><input type="hidden" name="action" value="addon_save"><input type="hidden" name="addon_id" value="<?=(int)($editing['id']??0)?>">
+        <div class="form-grid">
+            <label class="field wide">Display name<input name="name" maxlength="120" value="<?=gv_e($editing['name']??'')?>" placeholder="Use add-on name"></label>
+            <label class="field wide">Configured HTTPS manifest URL<textarea name="manifest" rows="4" autocomplete="off" spellcheck="false" <?=$editing?'':'required'?> placeholder="https://addon.example/manifest.json"><?=gv_e($editingManifest)?></textarea><span class="help">Use the full manifest URL of an authorized add-on. Enabled sources are queried for movies and series.</span></label>
+            <label class="field wide">Custom navigation name<input name="menu_name" maxlength="60" value="<?=gv_e($editing['menu_name']??'')?>" placeholder="e.g. Sports"><span class="help">Leave blank to hide the dedicated menu.</span></label>
+            <label class="field">Display order<input name="sort_order" type="number" min="0" max="9999" value="<?=(int)($editing['sort_order']??0)?>"></label>
+        </div>
+        <label class="check"><input type="checkbox" name="enabled" value="1" <?=!$editing||(int)$editing['enabled']?'checked':''?>>Enable this add-on</label>
+        <label class="check"><input type="checkbox" name="rights" value="1" required>I confirm I am authorized to use this add-on in this player.</label>
+        <div class="form-actions"><button class="btn" type="submit"><?=$editing?'Update add-on':'Verify &amp; add'?></button><?php if($editing):?><a class="btn secondary" href="<?=gv_link(['view'=>'admin'])?>">Cancel</a><?php endif;?></div></form>
+        </section>
+    <section class="card"><div class="section-title"><h2>Saved add-ons</h2><span class="muted small"><?=count($allAddons)?></span></div>
+    <?php if(!$allAddons):?><p class="muted">No configured add-ons. Add an authorized manifest above.</p><?php endif;?>
+    <?php foreach($allAddons as $a):?>
+    <div class="addon-row"><div><strong><?=gv_e($a['name'])?></strong><div class="small muted"><?=gv_e(implode(' · ',json_decode($a['types'],true)?:[]))?></div><span class="state <?=((int)$a['enabled']?'':'off')?>"><?=((int)$a['enabled']?'Enabled':'Disabled')?></span></div><div class="btn-row"><a class="btn secondary" href="<?=gv_link(['view'=>'admin','edit'=>(int)$a['id']])?>#admin-addons">Edit</a><form method="post" class="mini"><input type="hidden" name="csrf" value="<?=gv_csrf()?>"><input type="hidden" name="action" value="addon_delete"><input type="hidden" name="addon_id" value="<?=(int)$a['id']?>"><label class="check"><input type="checkbox" name="confirm_delete" value="1" required>Confirm</label><button class="btn danger" type="submit">Remove</button></form></div></div>
+    <?php endforeach;?></section>
+</div></section><section id="admin-export" class="gc-admin-section">    <section class="card"><h2>Complete VOD M3U</h2><form method="post"><input type="hidden" name="csrf" value="<?=gv_csrf()?>"><input type="hidden" name="action" value="export_m3u"><button class="btn" type="submit">Download Cached VOD M3U</button></form><p>Cached entries: <?= (int)$db->query("SELECT COUNT(*) FROM vod_export_index i WHERE i.addon_id=0 OR EXISTS (SELECT 1 FROM addons a WHERE a.id=i.addon_id AND a.enabled=1)")->fetchColumn() ?>. Browsing catalogs and opening series builds this index automatically. Export does not contact providers.</p></section></section><section id="admin-diagnostics" class="gc-admin-section">    <section class="card"><h2>Catalog Diagnostics</h2><p class="muted">Latest 100 catalog failures. Provider secrets are excluded. Reproduce a catalog error, then refresh this admin page.</p>
+    <?php $diagnosticRows=$db->query('SELECT d.*,a.name AS addon_name FROM catalog_diagnostics d LEFT JOIN addons a ON a.id=d.addon_id ORDER BY d.created DESC,d.rowid DESC LIMIT 100')->fetchAll(); ?>
+    <?php if(!$diagnosticRows): ?><p>No catalog failures recorded yet.</p><?php endif; ?>
+    <?php foreach($diagnosticRows as $diag): ?><div class="addon-row"><div><strong><?=gv_e($diag['ref'])?> — <?=gv_e($diag['addon_name']??('Add-on #'.$diag['addon_id']))?></strong><div class="small muted"><?=gv_e(gmdate('Y-m-d H:i:s',$diag['created']))?> UTC · Catalog fingerprint <?=gv_e($diag['catalog'])?></div><div><?=gv_e($diag['kind'])?> · <?=gv_e($diag['location'])?></div><div><?=gv_e($diag['detail'])?></div></div></div><?php endforeach; ?></section>
+</section><section id="admin-security" class="gc-admin-section">    <section class="card"><h2>Administrator password</h2><form method="post"><input type="hidden" name="csrf" value="<?=gv_csrf()?>"><input type="hidden" name="action" value="password"><div class="form-grid"><label class="field">Current password<input type="password" name="old_password" autocomplete="current-password" required></label><label class="field">New password<input type="password" name="password" minlength="12" maxlength="72" autocomplete="new-password" required></label><label class="field">Confirm new password<input type="password" name="confirm_password" minlength="12" maxlength="72" autocomplete="new-password" required></label></div><div class="form-actions"><button class="btn secondary" type="submit">Change password</button></div></form></section>
+</section></div></div>
+    <?php endif;?>
+
+<?php elseif($view==='catalog'): ?>
+    <?php if($isHome&&$catalog):
+        $heroItems=[];foreach($catalog as $candidate)if(gv_image($candidate['backdrop_path']??null,'w1280')!==''){$heroItems[]=$candidate;if(count($heroItems)>=3)break;}
+        if(!$heroItems)$heroItems=[$catalog[0]];
+        $genreNames=[28=>'Action',12=>'Adventure',16=>'Animation',35=>'Comedy',80=>'Crime',99=>'Documentary',18=>'Drama',10751=>'Family',14=>'Fantasy',36=>'History',27=>'Horror',10402=>'Music',9648=>'Mystery',10749=>'Romance',878=>'Science fiction',53=>'Thriller',10752=>'War',37=>'Western'];
+    ?>
+    <div class="hero-carousel" id="gc-home-hero">
+        <?php foreach($heroItems as $heroIndex=>$hero):
+            $background=gv_image($hero['backdrop_path']??null,'original');
+            $genres=[];foreach((array)($hero['genre_ids']??[]) as $genreId)if(is_int($genreId)&&isset($genreNames[$genreId])){$genres[]=$genreNames[$genreId];if(count($genres)>=2)break;}
+        ?>
+        <section data-movie="<?=(int)$hero['id']?>" class="hero hero-home hero-slide" <?=$heroIndex?'hidden':''?> aria-label="<?=gv_e(gv_title($hero))?>">
+            <?php if($background!==''):?><img class="hero-art" src="<?=gv_e($background)?>" alt="" <?=$heroIndex?'loading="lazy"':'fetchpriority="high"'?>><?php endif;?>
+            <div class="hero-body">
+                <span class="featured-label">FEATURED MOVIE</span>
+                <h1><?=gv_e(gv_title($hero))?></h1>
+                <div class="title-meta"><?php if(gv_year($hero)!==''):?><span><?=gv_e(gv_year($hero))?></span><?php endif;?><?php foreach($genres as $genre):?><span class="meta-dot">·</span><span><?=gv_e($genre)?></span><?php endforeach;?></div>
+                <?php if(!empty($hero['overview'])):?><p><?=gv_e(gv_text($hero['overview'],500))?></p><?php endif;?>
+                <div class="btn-row">
+                    <a class="btn hero-watch" href="<?=gv_link(['view'=>'watch','type'=>'movie','id'=>(int)$hero['id']])?>"><span aria-hidden="true">▶</span> Play Now</a>
+                    <button type="button" class="btn secondary my-list-toggle" data-id="<?=(int)$hero['id']?>" data-type="movie" data-title="<?=gv_e(gv_title($hero))?>" data-year="<?=gv_e(gv_year($hero))?>" data-image="<?=gv_e(gv_image($hero['poster_path']??null))?>" aria-pressed="false">+ My List</button>
+                    <a class="btn secondary hero-info" href="<?=gv_link(['view'=>'title','type'=>'movie','id'=>(int)$hero['id']])?>" aria-label="More info" title="More info">i</a>
+                </div>
+            </div>
+        </section>
+        <?php endforeach;?>
+        <?php if(count($heroItems)>1):?><div class="hero-pagination" aria-label="Featured titles">
+            <button type="button" id="hero-prev" aria-label="Previous featured movie">‹</button>
+            <span id="gc-count" aria-live="polite">01 / <?=sprintf('%02d',count($heroItems))?></span>
+            <button type="button" id="hero-next" aria-label="Next featured movie">›</button>
+        </div><?php endif;?>
+    </div>
+    <?php endif;?>
+    <?php if($isHome):?>
+    <div id="gc-hub" data-base="<?=gv_e(gv_url())?>" data-enabled="<?=gv_e(implode(',',$homeEnabled))?>">
+        <section class="shelf" id="gc-resume" hidden><div class="section-title"><h2>Continue Watching</h2><button class="view-all" type="button" aria-expanded="false">View all ›</button></div><div class="grid"></div></section>
+
+    </div>
+    <?php endif;?>
+    <?php if($isHome&&$catalog):?>
+    <section class="shelf movie-shelf"><div class="section-title"><h2>Popular Movies</h2><a class="view-all" href="<?=gv_link(['type'=>'movie'])?>">View all <span aria-hidden="true">›</span></a></div>
+        <div class="grid"><?php foreach(array_slice($catalog,0,20) as $item)$posterCard($item,'movie');?></div>
+    </section>
+    <section class="shelf" id="gc-picks" hidden><div class="section-title"><h2>Picked for You</h2></div><div class="grid"></div></section>
+    <section class="shelf series-shelf"><div class="section-title"><h2>Popular Series</h2><a class="view-all" href="<?=gv_link(['type'=>'tv'])?>">View all <span aria-hidden="true">›</span></a></div>
+        <?php if($homeSeries):?><div class="grid"><?php foreach(array_slice($homeSeries,0,20) as $item)$posterCard($item,'tv');?></div><?php else:?><p class="muted"><?=gv_e($homeSeriesError?:'No popular series available.')?></p><?php endif;?>
+    </section>
+    <?php endif;?>
+    <?php if($isHome):?>
+        <?php if($configured):?>
+        <div class="gc-fetch" data-feed="trending" data-heading="Trending Now"></div>
+        <?php endif;?>
+    <?php endif;?>
+    <?php if(!$isHome&&$catalog):
+        $pageQuery=$multiSearch?['q'=>$q]:['type'=>$type,'q'=>$q];
+    ?>
+        <div class="section-title catalog-title"><h1><?=$q!==''?'Search results for “'.gv_e($q).'”':($type==='tv'?'Series':'Movies')?></h1></div>
+        <div class="grid catalog-grid"><?php foreach($catalog as $item)$posterCard($item,$multiSearch?(string)$item['media_type']:$type);?></div>
+        <div class="pagination"><?php if($page>1):?><a class="btn secondary" href="<?=gv_link($pageQuery+['page'=>$page-1])?>">Previous</a><?php endif;?><span class="muted">Page <?=$page?> of <?=$totalPages?></span><?php if($page<$totalPages):?><a class="btn secondary" href="<?=gv_link($pageQuery+['page'=>$page+1])?>">Next</a><?php endif;?></div>
+    <?php elseif($isHome&&$catalog):?><?php elseif(!$error):?><div class="card empty">No titles found. Try a different search.</div><?php else:?><div class="btn-row shelf"><a class="btn secondary" href="<?=gv_link(['view'=>'admin'])?>">Open Admin</a><a class="btn secondary" href="<?=gv_link()?>">Return to catalog</a></div><?php endif;?>
+
+<?php elseif($view==='catalogs'):?>
+    <div class="section-title catalog-title"><h1><?=gv_e($catalogAddonId?(($catalogGroups[$catalogAddonId]['addon']['menu_name']??'')?:($catalogGroups[$catalogAddonId]['addon']['name']??'Add-on catalogs')):'Add-on catalogs')?></h1></div>
+    <?php if($catalogAddonId&&isset($catalogGroups[$catalogAddonId])):?>
+    <form class="catalog-filter" method="get" action="<?=gv_link()?>"><input type="hidden" name="view" value="catalogs"><input type="hidden" name="addon" value="<?=$catalogAddonId?>"><label class="field">Search this add-on<input name="addon_q" type="search" maxlength="140" value="<?=gv_e($addonQuery)?>"></label><button class="btn">Search</button></form>
+    <?php if($addonQuery!==''):?>
+    <?php if(!$addonResults):?><p class="muted">No searchable catalogs returned results. Catalogs requiring additional filters can be searched individually below.</p><?php endif;?>
+    <?php foreach($addonResults as [$cat,$tiles]):?><section class="catalog-group"><h2><?=gv_e($cat['name'])?></h2><a class="btn secondary" href="<?=gv_link(['view'=>'addon_catalog','addon'=>$catalogAddonId,'catalog'=>$cat['key'],'extra'=>['search'=>$addonQuery]])?>">Open results</a><div class="grid catalog-grid"><?php foreach($tiles as $tile):?><a class="poster-card" href="<?=gv_link(gv_native_target($catalogAddonId,$tile['native_type']??$cat['type'],$tile['id'],$cat['key'],['search'=>$addonQuery]))?>"><div class="poster-image"><?php if($tile['poster']):?><img loading="lazy" referrerpolicy="no-referrer" src="<?=gv_e($tile['poster'])?>" alt=""><?php endif;?></div><span class="poster-title"><?=gv_e($tile['title'])?></span></a><?php endforeach;?></div></section><?php endforeach;?>
+    <?php if($addonErrors):?><p class="muted">Some catalogs could not be searched.</p><?php endif;?>
+    <?php endif;endif;?>
+    <form class="catalog-filter" method="get" action="<?=gv_link()?>">
+        <input type="hidden" name="view" value="catalogs"><input type="hidden" name="addon" value="<?=$catalogAddonId?>">
+        <label class="field">Filter catalogs<input type="search" name="catalog_search" maxlength="140" value="<?=gv_e($catalogSearch)?>" placeholder="Catalog or add-on name"></label>
+        <label class="field">Type<select name="kind"><option value="">All</option><option value="movie" <?=$catalogKind==='movie'?'selected':''?>>Movies</option><option value="series" <?=$catalogKind==='series'?'selected':''?>>Series</option></select></label>
+        <button class="btn" type="submit">Filter</button>
+    </form>
+    <?php $visibleCatalogs=0;foreach($catalogGroups as $addonId=>$group):
+        $info=$group['info'];$matches=[];
+        foreach($info['catalogs']??[] as $cat){
+            if($catalogKind!==''&&$cat['type']!==$catalogKind)continue;
+            if($catalogSearch!==''&&stripos($cat['name'].' '.$group['addon']['name'],$catalogSearch)===false)continue;
+            $matches[]=$cat;
+        }
+        if(!$matches&&($catalogKind!==''||$catalogSearch!==''))continue;
+    ?>
+    <section class="catalog-group">
+        <div class="section-title"><h2><?=gv_e($group['addon']['name'])?></h2><span class="muted small"><?=count($info['catalogs']??[])?> catalogs</span></div>
+        <?php if($matches):?><div class="addon-catalog-grid">
+            <?php foreach($matches as $cat):$visibleCatalogs++;?>
+            <a class="catalog-tile" href="<?=gv_link(['view'=>'addon_catalog','addon'=>$addonId,'catalog'=>$cat['key']])?>"><strong><?=gv_e($cat['name'])?></strong><span><?=gv_e(ucfirst($cat['type']))?></span></a>
+            <?php endforeach;?>
+        </div><?php elseif($admin&&(!empty($info['configurationRequired'])||!empty($info['error']))):?><p class="muted"><?=gv_e($info['error']?:'Configure the add-on and save its generated manifest URL.')?></p>
+        <?php else:?><p class="muted">No catalog resources declared.</p><?php endif;?>
+    </section>
+    <?php endforeach;?>
+    <?php if(!$catalogGroups&&!$error):?><div class="card empty">No enabled add-ons. Add one in Admin.</div>
+    <?php elseif(!$visibleCatalogs&&($catalogSearch!==''||$catalogKind!=='')):?><div class="card empty">No catalogs match your filter.</div><?php endif;?>
+
+<?php elseif($view==='addon_catalog'):?>
+    <?php if($selectedCatalog):[$catalogAddon,$descriptor]=$selectedCatalog;?>
+    <div class="section-title catalog-title"><div><div class="muted small"><?=gv_e($catalogAddon['name'])?></div><h1><?=gv_e($descriptor['name'])?></h1></div><a class="view-all" href="<?=gv_link(['view'=>'catalogs'])?>">All catalogs <span aria-hidden="true">›</span></a></div>
+    <?php $visibleExtras=array_values(array_filter($descriptor['extras']??[],static fn($e)=>$e['name']!=='skip'));?>
+    <?php if($visibleExtras):?><form class="catalog-filter" method="get" action="<?=gv_link()?>">
+        <input type="hidden" name="view" value="addon_catalog"><input type="hidden" name="addon" value="<?=$catalogAddonId?>"><input type="hidden" name="catalog" value="<?=gv_e($catalogKey)?>">
+        <?php foreach($visibleExtras as $extra):$field=$extra['name'];$value=$catalogFilter[$field]??'';?>
+        <label class="field"><?=gv_e(ucfirst(str_replace('_',' ',$field)))?>
+            <?php if($extra['options']):?><select name="extra[<?=gv_e($field)?>]" <?=$extra['required']?'required':''?>><option value=""><?=$extra['required']?'Choose…':'All'?></option><?php foreach($extra['options'] as $opt):?><option value="<?=gv_e($opt)?>" <?=$value===(string)$opt?'selected':''?>><?=gv_e($opt)?></option><?php endforeach;?></select>
+            <?php else:?><input type="<?=$field==='search'?'search':($field==='date'?'date':'text')?>" name="extra[<?=gv_e($field)?>]" value="<?=gv_e($value)?>" maxlength="250" <?=$extra['required']?'required':''?>><?php endif;?>
+        </label>
+        <?php endforeach;?><button class="btn" type="submit">Apply</button>
+    </form><?php endif;?>
+    <?php if($catalogMissing):?><div class="card empty">Choose the required catalog filters to browse titles.</div>
+    <?php elseif($catalogTiles):?><div class="grid catalog-grid">
+        <?php foreach($catalogTiles as $tile):
+            $target=gv_native_target($catalogAddonId,$tile['native_type']??$descriptor['type'],$tile['id'],$catalogKey,$catalogFilter);
+        ?><a class="poster-card" href="<?=gv_link($target)?>"><div class="poster-image"><?php if($tile['poster']!==''):?><img loading="lazy" referrerpolicy="no-referrer" src="<?=gv_e($tile['poster'])?>" alt="<?=gv_e($tile['title'])?>"><?php else:?><span class="no-poster"><?=gv_e($tile['title'])?></span><?php endif;?></div><span class="poster-title"><?=gv_e($tile['title'])?></span><span class="poster-year"><?=gv_e($tile['year']?:($tile['type']==='tv'?'Series':'Movie'))?></span></a><?php endforeach;?>
+    </div><?php elseif(!$error):?><div class="card empty">No titles returned by this catalog.</div><?php endif;?>
+    <?php if($catalogCanSkip&&!$catalogMissing&&!$error):
+        $navFilter=$catalogFilter;unset($navFilter['skip']);
+        $navQuery=['view'=>'addon_catalog','addon'=>$catalogAddonId,'catalog'=>$catalogKey,'extra'=>$navFilter];
+    ?><div class="pagination">
+        <?php if($catalogSkip>0):?><a class="btn secondary" href="<?=gv_link($navQuery+['skip'=>max(0,$catalogSkip-$catalogStep),'step'=>$catalogStep])?>">Previous</a><?php endif;?>
+        <?php if($catalogCount>0&&$catalogSkip+$catalogCount<=50000):?><a class="btn" href="<?=gv_link($navQuery+['skip'=>$catalogSkip+$catalogCount,'step'=>min(1000,$catalogCount)])?>">More titles</a><?php endif;?>
+    </div><?php endif;?>
+    <?php else:?><a class="btn secondary" href="<?=gv_link(['view'=>'catalogs'])?>">Back to add-on catalogs</a><?php endif;?>
+
+<?php elseif($view==='addon_title'):?>
+    <?php if($details&&!$error):?><div class="section-title catalog-title"><h1><?=gv_e(gv_title($details))?></h1></div>
+    <?php if($nativeVideos):?><section class="card"><h2>Choose an episode</h2><?php foreach($nativeVideos as $vid=>$name):?><div class="episode"><h3><?=gv_e($name)?></h3><a class="btn secondary" href="<?=gv_link(array_replace($nativeTarget,['view'=>'watch','video'=>(string)$vid]))?>">Watch</a></div><?php endforeach;?></section><?php endif;?><?php endif;?>
+    <a class="btn secondary" href="<?=gv_link($nativeBack)?>">Back to category</a>
+
+<?php elseif($view==='list'):?>
+    <div class="section-title catalog-title"><h1>My List</h1></div>
+    <div class="grid catalog-grid" id="my-list-grid" data-base="<?=gv_e(gv_url())?>"></div>
+    <p class="muted" id="my-list-empty">Save movies and series to find them here.</p>
+
+<?php elseif($view==='title'&&$details):?>
+    <?php $bg=gv_image($details['backdrop_path']??null,'w1280');?>
+    <section class="hero gc-feature"><?php if($bg!==''):?><img class="hero-art" src="<?=gv_e($bg)?>" alt=""><?php endif;?><div class="hero-body"><div class="gc-label"><?=$type==='tv'?'Series':'Movie'?></div><div class="title-meta"><span><?=gv_e(gv_year($details))?></span><?php if(!empty($details['vote_average'])):?><span>★ <?=gv_e(number_format((float)$details['vote_average'],1))?></span><?php endif;?></div><h1><?=gv_e(gv_title($details))?></h1><div class="genres"><?php foreach((array)($details['genres']??[]) as $g):if(is_array($g)):?><span class="chip"><?=gv_e($g['name']??'')?></span><?php endif;endforeach;?></div><p><?=gv_e(gv_text($details['overview']??'',1200))?></p><div class="btn-row"><?php if(($type==='movie'||$selectedEpisode)&&$error===''):?><a class="btn hero-watch" href="<?=gv_link(['view'=>'watch','type'=>$type,'id'=>$id,'season'=>$season,'episode'=>$episode])?>"><span class="gc-triangle" aria-hidden="true"></span> Watch now</a><?php endif;?><button type="button" class="btn secondary my-list-toggle" data-id="<?=$id?>" data-type="<?=gv_e($type)?>" data-title="<?=gv_e(gv_title($details))?>" data-year="<?=gv_e(gv_year($details))?>" data-image="<?=gv_e(gv_image($details['poster_path']??null))?>" aria-pressed="false">+ My List</button><a class="btn secondary" href="<?=gv_link(['type'=>$type])?>">Back to catalog</a></div></div></section>
+    <?php if($type==='tv'&&$seasons):?><section class="card"><h2>Episodes</h2><div class="season-tabs"><?php foreach($seasons as $s):$n=(int)$s['season_number'];?><a class="btn <?=$n===$season?'':'secondary'?>" href="<?=gv_link(['view'=>'title','type'=>'tv','id'=>$id,'season'=>$n])?>"><?=gv_e($s['name']??('Season '.$n))?></a><?php endforeach;?></div>
+        <?php foreach($episodes as $ep):if(!is_array($ep))continue;$n=(int)($ep['episode_number']??0);if($n<1)continue;$still=gv_image($ep['still_path']??null,'w300');?><div class="episode <?=$n===$episode?'is-selected':''?>"><?php if($still):?><img loading="lazy" src="<?=gv_e($still)?>" alt=""><?php else:?><div class="episode-still"></div><?php endif;?><div><h3><?=gv_e($n.'. '.($ep['name']??'Episode'))?></h3><p><?=gv_e(gv_text($ep['overview']??'',400))?></p></div><a class="btn secondary" href="<?=gv_link(['view'=>'watch','type'=>'tv','id'=>$id,'season'=>$season,'episode'=>$n])?>" <?=$n===$episode?'aria-current="true"':''?>><?=$n===$episode?'Selected':'Watch'?></a></div><?php endforeach;?>
+    </section><?php endif;?>
+
+<?php elseif($view==='watch'):?>
+    <?php $playerControls=static function():void{?>
+    <div class="player-toolbar">
+        <label class="player-setting">Playback engine<select id="player-engine"><option value="auto">Auto detect</option><option value="native">Native / direct video</option><option value="hls">HLS (.m3u8)</option><option value="dash">MPEG-DASH (.mpd)</option><option value="ts">MPEG-TS (.ts / .m2ts)</option><option value="flv">FLV (.flv)</option></select></label>
+        <button type="button" id="player-retry" class="btn secondary" disabled>Retry</button>
+        <button type="button" id="player-back" class="btn secondary" disabled>−10s</button>
+        <button type="button" id="player-forward" class="btn secondary" disabled>+10s</button>
+        <label class="player-setting">Speed<select id="player-speed"><option value="0.5">0.5×</option><option value="0.75">0.75×</option><option value="1" selected>1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label>
+        <label class="check player-setting"><input type="checkbox" id="player-auto-failover" checked>Auto switch sources</label>
+    </div>
+    <?php };?>
+    <?php if(!$playerOnly&&$details):?><div class="section-title"><h1 id="gc-watch-title"><?=gv_e(gv_title($details))?></h1><div class="btn-row"><a class="btn secondary" href="<?=$nativeRoute?gv_link(array_replace($nativeTarget,['view'=>'watch','video'=>$nativeVideo,'player_only'=>'1'])):gv_player_link($type,$id,$season,$episode)?>">Open fullscreen player</a><a class="btn secondary" href="<?=$nativeRoute?gv_link(count($nativeVideos)>1?$nativeTarget:$nativeBack):gv_link(['view'=>'title','type'=>$type,'id'=>$id,'season'=>$season,'episode'=>$episode])?>"><?=$nativeRoute?(count($nativeVideos)>1?'Back to episodes':'Back to category'):'Back to title'?></a></div></div>
+    <?php if(!$nativeRoute&&$type==='tv'):?><p class="muted" id="gc-watch-episode">Season <?=$season?> · Episode <?=$episode?> <?=gv_e($selectedEpisode['name']??'')?></p><?php endif;?><?php endif;?>
+    <?php if($streams&&!$error):?><div class="layout <?=$playerOnly?'standalone-layout':''?> <?=$nativeRoute?'native-layout':''?>"><section class="playback-area"><div class="player" id="gc-player-frame" tabindex="0"
+    data-base="<?=gv_e(gv_url())?>" data-addon="<?=(int)($nativeRoute?$catalogAddonId:0)?>"
+    data-key="<?=gv_e($nativeRoute?'native:'.$catalogAddonId.':'.hash('sha256',json_encode([$nativeType,$nativeMetaId,$playId],JSON_INVALID_UTF8_SUBSTITUTE)):$type.':'.$id.($type==='tv'?':'.$season.':'.$episode:''))?>"
+    data-watch="<?=gv_link($nativeRoute?array_replace($nativeTarget,['view'=>'watch','video'=>$playId]):['view'=>'watch','type'=>$type,'id'=>$id,'season'=>$season,'episode'=>$episode])?>"
+    data-name="<?=gv_e(gv_title($details))?>" data-episode="<?=gv_e($nativeRoute?($episodeTitle??''):($type==='tv'?'S'.$season.' E'.$episode:''))?>"
+    data-genres="<?=gv_e(implode(',',array_map('intval',array_column((array)($details['genres']??[]),'id'))))?>"
+    data-image="<?=gv_e($nativeRoute?gv_text($meta['background']??$meta['poster']??'',2048):(gv_image($selectedEpisode['still_path']??$details['backdrop_path']??null,'w780')?:gv_image($details['poster_path']??null)))?>" aria-label="Video player"><span id="gc-page-media-title" hidden><?=gv_e($mediaTitle??gv_title($details))?></span><video id="video" controls playsinline preload="none" referrerpolicy="no-referrer"<?php if(($poster=gv_image($details['backdrop_path']??null,'w1280'))!==''):?> poster="<?=gv_e($poster)?>"<?php endif;?>></video>
+<div id="gc-embed-ui" class="gc-embed-ui" hidden>
+    <div class="gc-embed-brand">
+        <a class="gc-return" aria-label="Back to title" href="<?=$nativeRoute?gv_link(count($nativeVideos)>1?$nativeTarget:$nativeBack):gv_link(['view'=>'title','type'=>$type,'id'=>$id,'season'=>$season,'episode'=>$episode])?>"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M15 5 8 12l7 7"/></svg></a>
+        <span class="gc-logo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M4 2 22 12 4 22Z"/></svg></span><span class="gc-word"><?=gv_e($site)?></span>
+        <time id="gc-embed-clock"></time>
+    </div>
+    <div id="gc-transport" hidden>
+            <button type="button" id="gc-embed-back" title="Back ten seconds" aria-label="Back ten seconds"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path  d="M7 5a9 9 0 1 1-3.7 5M7 1v5h5"/><text x="12" y="15.8" stroke="none" fill="currentColor" text-anchor="middle" font-size="8" font-weight="600">10</text></svg></button>
+            <button type="button" id="gc-embed-play" class="gc-embed-play" title="Play" aria-label="Play"><svg class="gc-play-icon" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M6 2 L24 12 L6 22 Z"/></svg><svg class="gc-pause-icon" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M5 3 H10 V21 H5 Z M14 3 H19 V21 H14 Z"/></svg></button>
+            <button type="button" id="gc-embed-forward" title="Forward ten seconds" aria-label="Forward ten seconds"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path transform="translate(24 0) scale(-1 1)" d="M7 5a9 9 0 1 1-3.7 5M7 1v5h5"/><text x="12" y="15.8" stroke="none" fill="currentColor" text-anchor="middle" font-size="8" font-weight="600">10</text></svg></button>
+    </div>
+    <?php
+        $gcInfo=[];
+        $gcDate=gv_text($details['release_date']??$details['first_air_date']??$details['year']??$details['releaseInfo']??'');
+        if(preg_match('/^[0-9]{4}/',$gcDate,$gcYear))$gcInfo[]=$gcYear[0];
+        $gcGenre=$details['genres'][0]??'';
+        $gcGenre=gv_text(is_array($gcGenre)?($gcGenre['name']??''):$gcGenre);
+        if($gcGenre!=='')$gcInfo[]=$gcGenre;
+    ?>
+    <div class="gc-now">
+        <div class="gc-kicker">Now playing</div>
+        <div class="gc-title"><?=gv_e($mediaTitle??gv_title($details))?></div>
+        <div class="gc-facts"><?php foreach($gcInfo as $fact):?><span><?=gv_e($fact)?></span><?php endforeach;?><span id="gc-embed-runtime" hidden></span><b id="gc-embed-resolution" hidden></b><b id="gc-embed-hdr" hidden>HDR</b></div>
+    </div>
+    <div id="gc-embed-center" class="gc-embed-center">
+        <div id="gc-embed-spinner" class="gc-embed-spinner" aria-hidden="true"><span class="gc-embed-wheel-track"></span><span class="gc-embed-wheel-number"><strong id="gc-embed-wheel-count">1 / <?=count($streams)?></strong><small>Connecting to source</small></span></div>
+        <span id="gc-embed-message" class="gc-embed-message">Loading video…</span>
+        <button type="button" id="gc-embed-action" hidden>Play</button>
+    </div>
+    <div id="gc-embed-chrome" class="gc-embed-chrome">
+        <input type="range" min="0" max="1000" value="0" step="1" id="gc-embed-progress" class="gc-embed-progress" aria-label="Playback position" disabled>
+        <div class="gc-embed-row">
+            <button type="button" id="gc-embed-mute" title="Mute" aria-label="Mute"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M3 9h4l5-4v14l-5-4H3Z"/><path class="sound" d="M15.5 8a6 6 0 0 1 0 8M18.5 5a10 10 0 0 1 0 14"/><path class="silent" d="m16 10 5 5m0-5-5 5"/></svg></button>
+            <input type="range" id="gc-embed-volume" class="gc-embed-volume" min="0" max="1" step=".05" value="1" aria-label="Volume">
+            <span class="gc-embed-time" id="gc-embed-time">0:00 / 0:00</span>
+            <span class="gc-embed-spacer"></span>
+            <button type="button" id="gc-embed-source-button" class="gc-embed-track-button" title="Change source language" aria-label="Change source language" aria-expanded="false" aria-controls="gc-embed-settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><ellipse cx="12" cy="12" rx="4" ry="9.5"/><path d="M3 9h18M3 15h18"/></svg></button>
+            <button type="button" id="gc-embed-audio-button" class="gc-embed-track-button" title="Audio tracks" aria-label="Audio tracks" aria-expanded="false" aria-controls="gc-embed-settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M2 11v2m4-6v10m4-14v18m4-14v10m4-12v14m4-9v4"/></svg></button>
+            <button type="button" id="gc-embed-captions-button" class="gc-embed-track-button" title="Subtitles" aria-label="Subtitles" aria-expanded="false" aria-controls="gc-embed-settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><rect x="1.5" y="4" width="21" height="16" rx="3"/><path d="M10 10a2.8 3 0 1 0 0 4m8-4a2.8 3 0 1 0 0 4"/></svg></button>
+            <button type="button" id="gc-embed-settings-button" title="Playback settings" aria-label="Playback settings" aria-expanded="false" aria-controls="gc-embed-settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M10 2h4l.6 2.5 2 .9L19 4.1l2 3.5-1.8 1.8.3 2.4 2.5 1-1 4-2.6-.1-1.6 1.8.4 2.4-3.8 1.1-1.4-2-1.4 2-3.8-1.1.4-2.4-1.6-1.8-2.6.1-1-4 2.5-1 .3-2.4L3 7.6l2-3.5 2.4 1.3 2-.9Z"/><circle cx="12" cy="12" r="3.4"/></svg></button>
+            <button type="button" id="gc-embed-download" title="Download current video" aria-label="Download current video"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M12 2v13m-5-5 5 5 5-5M3 15v5h18v-5"/></svg></button>
+            <button type="button" id="gc-embed-external" title="Open in external player" aria-label="Open in external player"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M13 4H4v16h16v-9M11 13 21 3m-6 0h6v6"/></svg></button>
+            <button type="button" id="gc-embed-cast" title="Cast video to TV" aria-label="Cast video to TV"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M2 7V4h20v16h-7M2 11a9 9 0 0 1 9 9M2 15a5 5 0 0 1 5 5M2 19v1h1"/></svg></button>
+            <button type="button" id="gc-embed-fullscreen" title="Fullscreen" aria-label="Fullscreen"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6"/></svg></button>
+        </div>
+        <div class="gc-embed-settings" id="gc-embed-settings" hidden>
+            <div class="gc-embed-settings-heading"><span id="gc-embed-settings-title">Playback settings</span><button type="button" id="gc-embed-settings-close" aria-label="Close settings">×</button></div>
+            <label id="gc-embed-source-row" hidden>Language <select id="gc-embed-source" aria-label="Source language"></select></label>
+            <label id="gc-embed-quality-row" hidden>Quality <select id="gc-embed-quality" aria-label="Video quality"></select></label>
+            <label id="gc-embed-audio-row" hidden>Audio <select id="gc-embed-audio" aria-label="Audio track"></select></label>
+            <label id="gc-embed-captions-row" hidden>Subtitles <select id="gc-embed-captions" aria-label="Subtitles"></select></label>
+            <div id="gc-embed-external-row" hidden><button type="button" id="gc-embed-vlc">Open in VLC</button><button type="button" id="gc-embed-m3u">Download M3U</button><button type="button" id="gc-embed-copy-url">Copy Video URL</button><input id="gc-embed-external-url" readonly aria-label="Video URL" style="width:100%;margin-top:6px"><small id="gc-embed-external-status" role="status">Open the named M3U playlist in VLC to retain the title. Raw URLs may display the ticket instead.</small></div>
+            <label id="gc-embed-speed-row">Speed <select id="gc-embed-speed" aria-label="Playback speed"><option value="0.5">0.5×</option><option value="0.75">0.75×</option><option value="1" selected>Normal</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label>
+        </div>
+    </div>
+</div>
+</div>
+    <?php if(!$playerOnly)$playerControls();?><p class="muted small" id="player-status" data-silent="<?=$playerOnly?'1':'0'?>" role="status" aria-live="polite">Selecting English-first compatible source…</p></section>
+    <div class="standalone-source-data" hidden aria-hidden="true"><?php if($playerOnly)$playerControls();?>
+        <?php foreach($streams as $source):?><button type="button" class="btn secondary play-source" data-hdr="<?=preg_match('/\bHDR(?:10)?\b/i',($source['label']??'').' '.($source['detail']??''))?1:0?>" data-url="<?=gv_e($source['url'])?>" data-playback-url="<?=gv_e($source['playbackUrl']??$source['url'])?>" data-external-url="<?=gv_e($source['externalUrl']??'')?>" data-external-error="<?=gv_e($source['externalError']??'')?>" data-direct-allowed="<?=!empty($source['directAllowed'])?'1':'0'?>" data-mime="<?=gv_e($source['mime']??'')?>" data-language="<?=gv_e($source['language']??'Unknown')?>" aria-pressed="false">Play</button><?php endforeach;?>
+    </div>
+    <?php if(!$playerOnly)$recommendationPanel();?></div>
+    <?php elseif(!$error):?>
+        <?php if(!$playerOnly):?><div class="layout <?=$nativeRoute?'native-layout':''?>"><?php endif;?>
+        <div class="card empty">No supported direct media source could be selected.<?=$admin?' See provider diagnostics below.':''?></div>
+        <?php if($admin):?><details class="card" open><summary>Provider diagnostics</summary><?php if(!$warnings):?><p>No enabled provider produced a stream lookup.</p><?php endif;?><?php foreach($warnings as $warning):?><p class="small"><?=gv_e($warning)?></p><?php endforeach;?></details><?php endif;?>
+        <?php if(!$playerOnly):$recommendationPanel();?></div><?php endif;?>
+    <?php endif;?>
+<?php endif;?>
+</main>
+<?php if(!$playerOnly):?><footer class="footer">Copyright © 2026 IPTVNETWORKING GAMECHANGER - OTT. All rights reserved. Metadata: <a href="https://www.themoviedb.org/" target="_blank" rel="noopener noreferrer">TMDB</a>.</footer><?php endif;?>
+<script nonce="<?=gv_e($nonce)?>">
+(()=>{
+    const frame=document.getElementById('gc-player-frame'),hub=document.getElementById('gc-hub');
+    if(!frame&&!hub)return;
+    const base=new URL((frame||hub).dataset.base,location.origin);
+    const store='gc-watch-v1:'+base.pathname;
+    function read(){
+        try{return JSON.parse(localStorage.getItem(store)||'[]').filter(x=>x&&typeof x.title==='string'&&typeof x.url==='string'&&x.url.startsWith(base.pathname+'?')&&x.seconds>=5&&x.duration>x.seconds).slice(0,60)}catch{return []}
+    }
+    function write(entries){try{localStorage.setItem(store,JSON.stringify(entries.slice(0,60)))}catch{}}
+    if(frame){
+        const video=document.getElementById('video'),d=frame.dataset;
+        const saved=read().find(x=>x.key===d.key);
+        if(saved&&new URL(location.href).searchParams.get('resume')==='1')frame.dataset.start=String(saved.seconds);
+        let stamp=0,engaged=false;
+        video.addEventListener('playing',()=>engaged=true);
+        function record(){
+            if(!engaged||!Number.isFinite(video.duration)||video.duration<10||video.currentTime<5)return;
+            const entries=read().filter(x=>x.key!==d.key);
+            if(!video.ended&&video.duration-video.currentTime>Math.min(25,video.duration*.04)){
+                entries.unshift({key:d.key,title:d.name,url:d.watch,image:d.image,episode:d.episode,addon:d.addon,genres:d.genres,seconds:Math.floor(video.currentTime),duration:Math.round(video.duration)});
+            }
+            write(entries);stamp=Date.now();
+        }
+        video.addEventListener('timeupdate',()=>{if(Date.now()-stamp>5000)record()});
+        for(const name of ['pause','ended','seeked'])video.addEventListener(name,record);
+        document.addEventListener('visibilitychange',()=>{if(document.hidden)record()});
+        window.addEventListener('pagehide',record);
+        return;
+    }
+    const el=(tag,cls,text)=>{const n=document.createElement(tag);n.className=cls;if(text)n.textContent=text;return n};
+    const shelf=document.getElementById('gc-resume'),grid=shelf.querySelector('.grid'),all=shelf.querySelector('button');
+    const picks=document.getElementById('gc-picks'),enabled=hub.dataset.enabled.split(',');
+    function render(){
+        const entries=read().filter(x=>{
+            try{
+                const url=new URL(x.url,location.origin),q=url.searchParams;
+                if(url.origin!==location.origin||url.pathname!==base.pathname||q.get('view')!=='watch')return false;
+                if(q.has('addon'))return enabled.includes(q.get('addon'))&&['movie','series','tv'].includes(q.get('native_type'));
+                return ['movie','tv'].includes(q.get('type'));
+            }catch{return false}
+        });
+        grid.replaceChildren();shelf.hidden=!entries.length;all.hidden=entries.length<5;
+        const weights=new Map(),seen=new Set();
+        for(const x of entries){
+            const href=new URL(x.url,location.origin);
+            if(href.origin!==location.origin||href.pathname!==base.pathname||href.searchParams.get('view')!=='watch')continue;
+            href.searchParams.set('resume','1');
+            seen.add(x.key.split(':').slice(0,2).join(':'));
+            for(const genre of (x.genres||'').split(','))if(genre)weights.set(genre,(weights.get(genre)||0)+1);
+            const item=el('div','gc-item'),link=el('a','gc-continue'),art=el('div','gc-still');
+            link.href=href.href;
+            if(/^https:\/\//i.test(x.image)){
+                const img=el('img','');img.alt='';img.loading='lazy';img.referrerPolicy='no-referrer';img.src=x.image;img.onerror=()=>img.remove();art.append(img);
+            }
+            const bar=el('progress','');bar.max=x.duration;bar.value=x.seconds;bar.setAttribute('aria-label','Watched');
+            art.append(el('span','gc-go','▶'),bar);
+            const left=Math.ceil((x.duration-x.seconds)/60);
+            link.append(art,el('strong','',x.title),el('small','',(x.episode?x.episode+' · ':'')+(left>=60?Math.floor(left/60)+'h '+left%60+'m':left+' min')+' left'));
+            const remove=el('button','gc-remove');remove.type='button';remove.setAttribute('aria-label','Remove '+x.title+' from Continue Watching');
+            remove.onclick=()=>{write(read().filter(e=>e.key!==x.key));render()};
+            item.append(link,remove);grid.append(item);
+        }
+        if(!picks)return;
+        const target=picks.querySelector('.grid');target.replaceChildren();
+        const scored=[...document.querySelectorAll('.movie-shelf .poster-card,.series-shelf .poster-card')].map(card=>[card,card.dataset.genres.split(',').reduce((sum,id)=>sum+(weights.get(id)||0),0)]);
+        for(const [card,score] of scored.sort((a,b)=>b[1]-a[1])){
+            if(score&&!seen.has(card.dataset.key))target.append(card.cloneNode(true));
+            if(target.children.length===10)break;
+        }
+        picks.hidden=!target.children.length;
+    }
+    all.onclick=()=>{const expanded=grid.classList.toggle('expanded');all.setAttribute('aria-expanded',String(expanded));all.textContent=expanded?'Show less':'View all ›'};
+    render();window.addEventListener('pageshow',render);window.addEventListener('storage',render);
+    const request=async params=>{
+        const u=new URL(base);u.search=new URLSearchParams({view:'home_feed',...params});
+        const r=await fetch(u);if(!r.ok)throw Error();return r.json()
+    };
+    function feature(slide){
+        if(!slide||slide.dataset.loaded)return;slide.dataset.loaded='1';
+        request({feed:'feature',id:slide.dataset.movie}).then(info=>{
+            if(info.minutes>0){
+                const meta=slide.querySelector('.title-meta');
+                if(meta.children.length)meta.append(el('span','meta-dot','·'));
+                meta.append(el('span','',Math.floor(info.minutes/60)+'h '+info.minutes%60+'m'));
+            }
+            if(!info.logo)return;
+            const title=slide.querySelector('h1'),logo=new Image();logo.alt=title.textContent;
+            logo.onload=()=>{title.replaceChildren(logo);title.classList.add('gc-wordmark')};logo.src=info.logo;
+        }).catch(()=>{});
+    }
+    const slides=document.querySelectorAll('.hero-slide');
+    const observer=new MutationObserver(()=>feature(document.querySelector('.hero-slide:not([hidden])')));
+    slides.forEach(slide=>observer.observe(slide,{attributes:true,attributeFilter:['hidden']}));
+    feature(document.querySelector('.hero-slide:not([hidden])'));
+    let queue=Promise.resolve();
+    function load(slot){
+        const d=slot.dataset;
+        queue=queue.then(async()=>{
+            const items=await request({feed:'trending'});
+            if(!items.length)return;
+            const heading=el('div','section-title'),cards=el('div','grid');heading.append(el('h2','',d.heading));
+            for(const item of items){
+                const a=el('a','poster-card'),box=el('div','poster-image');a.href=item.url;
+                if(item.image){const img=el('img','');img.src=item.image;img.alt='';img.loading='lazy';img.referrerPolicy='no-referrer';box.append(img)}
+                else box.append(el('span','no-poster',item.title));
+                if(item.summary)box.append(el('span','gc-summary',item.summary));
+                a.append(box,el('span','poster-title',item.title),el('span','poster-year',item.year));cards.append(a);
+            }
+            slot.classList.add('shelf');slot.append(heading,cards);
+        }).catch(()=>{}).finally(()=>{if(!slot.children.length)slot.remove()});
+    }
+    const lazy=new IntersectionObserver(entries=>{for(const e of entries)if(e.isIntersecting){lazy.unobserve(e.target);load(e.target)}},{rootMargin:'350px'});
+    document.querySelectorAll('.gc-fetch').forEach(slot=>lazy.observe(slot));
+})();
+</script>
+<script nonce="<?=gv_e($nonce)?>">
+(()=>{
+    'use strict';
+    const video=document.getElementById('video'), status=document.getElementById('player-status');
+    if(!video||!status)return;
+    const engineSelect=document.getElementById('player-engine'), retry=document.getElementById('player-retry');
+    const back=document.getElementById('player-back'), forward=document.getElementById('player-forward'), speed=document.getElementById('player-speed');
+    const buttons=[...document.querySelectorAll('.play-source')];
+    const autoSwitch=document.getElementById('player-auto-failover');
+    const scriptNonce=document.currentScript?.nonce||'';
+    function externalPageTitle(){
+        const page=document.getElementById('gc-page-media-title')?.textContent?.trim();
+        const heading=document.getElementById('gc-watch-title')?.textContent?.trim();
+        const episode=document.getElementById('gc-watch-episode')?.textContent?.trim();
+        return (heading && page && page.startsWith(heading) ? page : (heading ? [heading,episode].filter(Boolean).join(' - ') : page))?.replace(/[\r\n\x00-\x1f]/g,' ').trim()||'Video';
+    }
+    function externalPlaylistFilename(title){
+        return (title.replace(/[<>:\x22/\\|?*]/g,'_').replace(/[. ]+$/,'').slice(0,150)||'Video')+'.m3u';
+    }
+    // Pinned public playback libraries are loaded only when their engine is selected.
+    const libraries={
+        hls:{url:'https://cdn.jsdelivr.net/npm/hls.js@1.7.5/dist/hls.min.js',global:'Hls'},
+        dash:{url:'https://cdn.dashjs.org/v5.0.3/modern/umd/dash.all.min.js',global:'dashjs'},
+        ts:{url:'https://cdn.jsdelivr.net/npm/mpegts.js@1.8.2/dist/mpegts.min.js',global:'mpegts'}
+    };
+    const pending=new Map();
+    let active=null,reported=null,current=null,run=0,engine='native',started=false,resetting=false,failure=false,timer=null,destroy=null,stallTimer=null,nextTimer=null;
+    let resumeAt=0,lastPosition=0,attempted=new Set(),opaqueHlsFallback=false,routeTried=new Set(),directRoute=false;
+    // Both playback routes use this single custom player UI. The ordinary watch
+    // page also retains its source list, engine settings, and diagnostics.
+    function setupEmbedControls(){
+        const ui=document.getElementById('gc-embed-ui');
+        if(!ui)return null;
+        const frame=document.getElementById('gc-player-frame');
+        const el=name=>document.getElementById('gc-embed-'+name);
+        const center=el('center'), spinner=el('spinner'), message=el('message'), action=el('action'),wheelCount=el('wheel-count');
+        const progress=el('progress'), time=el('time'), play=el('play'), mute=el('mute'), volume=el('volume');
+        const pane=el('settings'), settingsButton=el('settings-button'), full=el('fullscreen'), chrome=el('chrome');
+        const uiSpeed=el('speed'),sourceButton=el('source-button'),audioButton=el('audio-button'),captionsButton=el('captions-button'),paneTitle=el('settings-title'),speedRow=el('speed-row');
+        let hideTimer=null,mode='loading',backend=null,backendType='native',scrubbing=false,lastPointer='mouse';
+        let selectedQuality='auto',captionDisabled=true,paneMode='all',audioChosen=false;
+        const englishTrack=t=>/^(en(?:[-_][a-z0-9]+)*|eng|english)$/i.test(String(t?.lang||t?.language||''))||/\benglish\b/i.test(String(t?.name||t?.label||''));
+        function clock(seconds){
+            const n=Math.max(0,Math.floor(Number.isFinite(seconds)?seconds:0));
+            const h=Math.floor(n/3600),m=Math.floor(n%3600/60),s=n%60;
+            return (h?h+':'+String(m).padStart(2,'0'):String(m))+':'+String(s).padStart(2,'0');
+        }
+        const transport=document.getElementById('gc-transport');
+        const localClock=()=>{el('clock').textContent=new Date().toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'});};
+        localClock();setInterval(localClock,15000);
+        function mediaFacts(){
+            const mins=Math.round(video.duration/60),runtime=el('runtime'),resolution=el('resolution');
+            runtime.hidden=!Number.isFinite(mins)||mins<1;
+            runtime.textContent=runtime.hidden?'':(mins>=60?Math.floor(mins/60)+'h ':'')+mins%60+'m';
+            const w=video.videoWidth,h=video.videoHeight;
+            resolution.hidden=!h;
+            resolution.textContent=w>=7680?'8K':w>=3840?'4K':h>=1080?'FHD':h>=720?'HD':h+'p';
+            el('hdr').hidden=!h||current?.dataset.hdr!=='1';
+        }
+        function paintRange(){
+            const pct=Number(progress.value)/10;
+            let buffered=pct;
+            for(let i=0;i<video.buffered.length;i++){
+                if(video.buffered.start(i)<=video.currentTime&&video.buffered.end(i)>=video.currentTime&&Number.isFinite(video.duration)&&video.duration>0){
+                    buffered=Math.max(pct,Math.min(100,100*video.buffered.end(i)/video.duration));break;
+                }
+            }
+            progress.style.setProperty('--fill',pct+'%');
+            progress.style.setProperty('--buffer',buffered+'%');
+        }
+        for(const event of ['loadedmetadata','durationchange','resize','emptied'])video.addEventListener(event,mediaFacts);
+        video.addEventListener('progress',paintRange);
+        ui.querySelector('.gc-return').addEventListener('click',event=>{
+            if(document.fullscreenElement||document.webkitFullscreenElement){event.preventDefault();void toggleFullscreen();}
+        });
+        function updateProgress(){
+            const valid=Number.isFinite(video.duration)&&video.duration>0;
+            progress.disabled=!valid;
+            if(!scrubbing)progress.value=valid?Math.round((video.currentTime||0)/video.duration*1000):0;
+            paintRange();
+            if(scrubbing)return;
+            time.textContent=clock(video.currentTime)+' / '+(valid?clock(video.duration):'--:--');
+        }
+        function updateButtons(){
+            const paused=video.paused||video.ended;
+            // SVG icons follow the accessible play/pause state below.
+            play.setAttribute('aria-label',paused?'Play':'Pause');play.title=paused?'Play':'Pause';
+            const muted=video.muted||video.volume===0;
+            mute.title=muted?'Unmute':'Mute';mute.setAttribute('aria-label',mute.title);
+            volume.style.setProperty('--fill',(muted?0:video.volume*100)+'%');
+            volume.value=muted?0:video.volume;
+        }
+        function chromeVisible(){return !frame.classList.contains('gc-controls-hidden');}
+        function showChrome(){
+            clearTimeout(hideTimer);frame.classList.remove('gc-controls-hidden');
+            if(mode==='playing'&&!video.paused&&pane.hidden){
+                hideTimer=setTimeout(()=>{
+                    if(mode==='playing'&&!video.paused&&pane.hidden&&!ui.contains(document.activeElement))frame.classList.add('gc-controls-hidden');
+                },3000);
+            }
+        }
+        function syncPane(){
+            const open=!pane.hidden;
+            ui.classList.toggle('gc-menu',open);
+            settingsButton.setAttribute('aria-expanded',String(open&&paneMode==='all'));
+            sourceButton.setAttribute('aria-expanded',String(open&&paneMode==='source'));
+            audioButton.setAttribute('aria-expanded',String(open&&paneMode==='audio'));
+            captionsButton.setAttribute('aria-expanded',String(open&&paneMode==='captions'));
+            el('external-row').hidden=paneMode!=='external';
+            paneTitle.textContent=paneMode==='external'?'External player':paneMode==='source'?'Source language':paneMode==='audio'?'Audio tracks':paneMode==='captions'?'Subtitles':'Playback settings';
+            speedRow.hidden=paneMode!=='all';
+        }
+        function closePane(){pane.hidden=true;syncPane();showChrome();}
+        function togglePane(kind){
+            if(!pane.hidden&&paneMode===kind){closePane();return;}
+            paneMode=kind;pane.hidden=false;refreshTracks();syncPane();showChrome();
+        }
+        function setStatus(text,terminal){
+            if(terminal){
+                mode='failed';frame.classList.remove('gc-loading');center.hidden=false;spinner.hidden=true;message.textContent='No available source could be played.';message.hidden=false;action.textContent='Retry';action.hidden=false;
+                closePane();return;
+            }
+            if(/^Loading selected language: /.test(text)){
+                mode='loading';frame.classList.add('gc-loading');center.hidden=false;spinner.hidden=true;message.hidden=false;action.hidden=true;
+                message.textContent=text.slice('Loading selected language: '.length);
+                showChrome();
+            }else if(/^(?:Opening source|Trying HLS|Buffering|Selecting)|Switching to the next source/.test(text)){
+                mode='loading';frame.classList.add('gc-loading');center.hidden=false;spinner.hidden=false;message.hidden=false;action.hidden=true;
+                const switching=text.includes('Switching to the next source');
+                const total=buttons.length;
+                const position=Math.min(total,Math.max(1,attempted.size+(switching?1:0)));
+                if(wheelCount)wheelCount.textContent=position+' / '+total;
+                spinner.style?.setProperty('--wheel-progress',total?(position/total*100)+'%':'0%');
+                const step=360/Math.max(total,1),gap=Math.min(3,step*.16);
+                spinner.style?.setProperty('--wheel-step',step+'deg');
+                spinner.style?.setProperty('--wheel-gap',gap+'deg');
+                spinner.style?.setProperty('--wheel-active-start',((position-1)*step)+'deg');
+                spinner.style?.setProperty('--wheel-active-end',(position*step)+'deg');
+                message.textContent=switching?'Switching to source '+position+' of '+total+'…'
+                    :text.startsWith('Buffering')?'Buffering video…'
+                    :'Trying source '+position+' of '+total+'…';
+                if(pane.hidden&&!video.paused)showChrome();
+            }else if(/^Ready|^Press Play/.test(text)){
+                mode='ready';frame.classList.remove('gc-loading');center.hidden=true;showChrome();
+            }else if(/^Playing source/.test(text)){
+                mode='playing';frame.classList.remove('gc-loading');center.hidden=true;showChrome();
+            }else if(text==='Paused'||text==='Playback ended.'){
+                mode='paused';frame.classList.remove('gc-loading');center.hidden=true;showChrome();
+            }
+            transport.hidden=mode==='loading'||mode==='failed';
+            ui.classList.toggle('gc-busy',transport.hidden);
+            updateButtons();updateProgress();
+        }
+        function togglePlayback(){
+            if(mode==='failed'){retry.click();return;}
+            if(video.paused||video.ended){if(video.ended)try{video.currentTime=0;}catch{} void tryPlay(run);}
+            else video.pause();
+            showChrome();
+        }
+        function toggleMute(){video.muted=!video.muted;if(!video.muted&&video.volume===0)video.volume=1;updateButtons();showChrome();}
+        async function toggleFullscreen(){
+            try{
+                if(document.fullscreenElement||document.webkitFullscreenElement){
+                    if(document.exitFullscreen)await document.exitFullscreen();
+                    else document.webkitExitFullscreen?.();
+                }else if(frame.requestFullscreen)await frame.requestFullscreen();
+                else if(frame.webkitRequestFullscreen)frame.webkitRequestFullscreen();
+                else if(video.webkitEnterFullscreen)video.webkitEnterFullscreen();
+            }catch{}
+            showChrome();
+        }
+        function refreshFullscreen(){
+            const isFull=!!(document.fullscreenElement||document.webkitFullscreenElement);
+            full.title=isFull?'Exit fullscreen':'Fullscreen';
+            full.setAttribute('aria-label',full.title);
+        }
+        function rows(name,items,choice,onChange){
+            const row=el(name+'-row'),select=el(name);
+            row.hidden=paneMode==='all'?items.length<2:(name!==paneMode||items.length===0);
+            select.replaceChildren();
+            for(const item of items){const option=document.createElement('option');option.value=String(item[0]);option.textContent=item[1];select.append(option);}
+            if(items.some(item=>String(item[0])===String(choice)))select.value=String(choice);
+            select.onchange=()=>{try{onChange(select.value);}catch{}showChrome();};
+        }
+        function levelsLabel(l,i){
+            const h=Number(l?.height||0);const rate=Number(l?.bitrate||l?.bandwidth||0);
+            return (h?h+'p':(l?.name||'Level '+(i+1)))+(rate>0?' · '+(rate/1000000).toFixed(1)+' Mbps':'');
+        }
+        function trackLabel(t,i){return String(t?.name||t?.label||t?.lang||t?.language||'Track '+(i+1)).slice(0,80);}
+        function refreshSources(){
+            const counts=new Map(),seen=new Map();
+            const languages=buttons.map(button=>String(button.dataset.language||'Unknown').slice(0,80));
+            for(const language of languages)counts.set(language,(counts.get(language)||0)+1);
+            const items=languages.map((language,index)=>{
+                const number=(seen.get(language)||0)+1;seen.set(language,number);
+                return [index,counts.get(language)>1?language+' '+number:language];
+            });
+            const selected=Math.max(0,buttons.indexOf(current));
+            rows('source',items,String(selected),value=>{
+                const button=buttons[Number(value)];
+                if(!button||button===current)return;
+                closePane();void open(button,rememberPosition(),false,null,true);
+            });
+            sourceButton.disabled=buttons.length<2;
+            sourceButton.title=sourceButton.disabled?'Only one source language available':'Change source language';
+        }
+        function refreshTracks(){
+            const none=[];let qualities=none,audios=none,captions=none,q='auto',a='0',c='off',chooseQ=()=>{},chooseA=()=>{},chooseC=()=>{};
+            try{
+                if(backendType==='hls'&&backend){
+                    const h=backend,levels=Array.isArray(h.levels)?h.levels:[],audio=Array.isArray(h.audioTracks)?h.audioTracks:[],sub=Array.isArray(h.subtitleTracks)?h.subtitleTracks:[];
+                    if(levels.length>1){qualities=[['auto','Auto'],...levels.map((l,i)=>[i,levelsLabel(l,i)])];q=h.autoLevelEnabled?'auto':String(h.currentLevel);chooseQ=v=>{h.currentLevel=v==='auto'?-1:Number(v);};}
+                    audios=audio.map((t,i)=>[i,trackLabel(t,i)]);a=String(h.audioTrack);chooseA=v=>{audioChosen=true;h.audioTrack=Number(v);};
+                    const en=audio.findIndex(englishTrack);if(!audioChosen&&en>=0&&h.audioTrack!==en){audioChosen=true;h.audioTrack=en;a=String(en);}
+                    if(captionDisabled){h.subtitleDisplay=false;if(h.subtitleTrack>=0)h.subtitleTrack=-1;}
+                    const embedded=Array.from(video.textTracks||[]).filter(t=>t.kind==='captions'||(t.kind==='subtitles'&&!sub.some(x=>String(x.name||'')===String(t.label||'')&&String(x.lang||'')===String(t.language||''))));
+                    if(captionDisabled)embedded.forEach(t=>{if(t.mode==='showing')t.mode='hidden';});
+                    if(sub.length||embedded.length){
+                        captions=[['off','Off'],...sub.map((t,i)=>['h:'+i,trackLabel(t,i)]),...embedded.map((t,i)=>['e:'+i,trackLabel(t,i)])];
+                        const shown=embedded.findIndex(t=>t.mode==='showing');c=captionDisabled?'off':shown>=0?'e:'+shown:h.subtitleTrack>=0?'h:'+h.subtitleTrack:'off';
+                        chooseC=v=>{captionDisabled=v==='off';const rendition=v.startsWith('h:');h.subtitleTrack=rendition?Number(v.slice(2)):-1;h.subtitleDisplay=rendition;embedded.forEach((t,i)=>{t.mode=v==='e:'+i?'showing':'hidden';});};
+                    }
+                }else if(backendType==='dash'&&backend){
+                    const d=backend,levels=d.getRepresentationsByType?.('video')||[],audio=d.getTracksFor?.('audio')||[],sub=d.getTracksFor?.('text')||[];
+                    if(levels.length>1){qualities=[['auto','Auto'],...levels.map((l,i)=>[String(l.id),levelsLabel(l,i)])];q=selectedQuality;chooseQ=v=>{selectedQuality=v;d.updateSettings({streaming:{abr:{autoSwitchBitrate:{video:v==='auto'}}}});if(v!=='auto'){const l=levels.find(x=>String(x.id)===v);if(l)d.setRepresentationForTypeById('video',l.id);}};}
+                    const currentAudio=d.getCurrentTrackFor?.('audio');
+                    audios=audio.map((t,i)=>[i,trackLabel(t,i)]);a=String(Math.max(0,audio.findIndex(t=>t===currentAudio||(t.id!=null&&t.id===currentAudio?.id))));chooseA=v=>{audioChosen=true;if(audio[Number(v)])d.setCurrentTrack(audio[Number(v)]);};
+                    const en=audio.findIndex(englishTrack);if(!audioChosen&&en>=0){audioChosen=true;if(a!==String(en))d.setCurrentTrack(audio[en]);a=String(en);}
+                    if(captionDisabled&&sub.length&&d.isTextEnabled?.())d.enableText?.(false);
+                    if(sub.length){captions=[['off','Off'],...sub.map((t,i)=>[i,trackLabel(t,i)])];const track=d.getCurrentTrackFor?.('text');c=captionDisabled?'off':String(Math.max(0,sub.findIndex(t=>t===track||(t.id!=null&&t.id===track?.id))));chooseC=v=>{captionDisabled=v==='off';d.enableText?.(!captionDisabled);d.setTextTrack(captionDisabled?-1:(sub[Number(v)]?.index??Number(v)));};}
+                }else{
+                    const audio=Array.from(video.audioTracks||[]),sub=Array.from(video.textTracks||[]).filter(t=>t.kind==='subtitles'||t.kind==='captions');
+                    audios=audio.map((t,i)=>[i,trackLabel(t,i)]);a=String(Math.max(0,audio.findIndex(t=>t.enabled)));chooseA=v=>{audioChosen=true;audio.forEach((t,i)=>{t.enabled=i===Number(v);});};
+                    const en=audio.findIndex(englishTrack);if(!audioChosen&&en>=0){audioChosen=true;audio.forEach((t,i)=>{t.enabled=i===en;});a=String(en);}
+                    if(captionDisabled)sub.forEach(t=>{if(t.mode==='showing')t.mode='disabled';});
+                    if(sub.length){captions=[['off','Off'],...sub.map((t,i)=>[i,trackLabel(t,i)])];const i=sub.findIndex(t=>t.mode==='showing');c=i<0?'off':String(i);chooseC=v=>{captionDisabled=v==='off';sub.forEach((t,i)=>{t.mode=!captionDisabled&&i===Number(v)?'showing':'disabled';});};}
+                }
+            }catch{}
+            if(!audios.length){audios=[['default','Default audio (no alternate tracks exposed)']];a='default';chooseA=()=>{};}
+            if(!captions.length){captions=[['off','No subtitles available']];c='off';}
+            refreshSources();rows('quality',qualities,q,chooseQ);rows('audio',audios,a,chooseA);rows('captions',captions,c,chooseC);
+            audioButton.disabled=false;captionsButton.disabled=false;
+            audioButton.title='Audio tracks';
+            captionsButton.title=captions.length<2?'No subtitles available':'Subtitles';
+            if(!pane.hidden&&paneMode==='captions'&&captionsButton.disabled)closePane();
+        }
+        function setBackend(type,value){
+            backendType=type;backend=value;selectedQuality='auto';captionDisabled=true;audioChosen=false;
+            refreshTracks();
+        }
+        frame.addEventListener('pointermove',event=>{lastPointer=event.pointerType||'mouse';showChrome();});
+        frame.addEventListener('pointerdown',event=>{lastPointer=event.pointerType||'mouse';if(event.target===video)frame.focus({preventScroll:true});});
+        ui.addEventListener('focusin',showChrome);
+        ui.addEventListener('focusout',()=>{setTimeout(showChrome,0);});
+        video.addEventListener('click',()=>{if(lastPointer==='touch'&&!chromeVisible())showChrome();else togglePlayback();});
+        video.addEventListener('dblclick',event=>{if(lastPointer!=='touch'){event.preventDefault();void toggleFullscreen();}});
+        for(const event of ['loadedmetadata','durationchange','timeupdate','seeked'])video.addEventListener(event,updateProgress);
+        for(const event of ['play','pause','ended','volumechange'])video.addEventListener(event,updateButtons);
+        let trackRefreshPending=false;
+        function scheduleTrackRefresh(){if(trackRefreshPending)return;trackRefreshPending=true;setTimeout(()=>{trackRefreshPending=false;refreshTracks();},0);}
+        for(const event of ['loadedmetadata','loadeddata','canplay','playing'])video.addEventListener(event,scheduleTrackRefresh);
+        for(const list of [video.textTracks,video.audioTracks])for(const event of ['addtrack','removetrack','change'])list?.addEventListener?.(event,scheduleTrackRefresh);
+        action.addEventListener('click',togglePlayback);play.addEventListener('click',togglePlayback);
+        mute.addEventListener('click',toggleMute);
+        volume.addEventListener('input',()=>{video.volume=Number(volume.value);video.muted=video.volume===0;updateButtons();showChrome();});
+        progress.addEventListener('input',()=>{scrubbing=true;paintRange();const pos=Number(progress.value)/1000*video.duration;time.textContent=clock(pos)+' / '+clock(video.duration);});
+        progress.addEventListener('change',()=>{try{if(Number.isFinite(video.duration))video.currentTime=Number(progress.value)/1000*video.duration;}catch{}scrubbing=false;updateProgress();showChrome();});
+        progress.addEventListener('blur',()=>{scrubbing=false;updateProgress();});
+        el('back').addEventListener('click',()=>{seek(-10);showChrome();});
+        el('forward').addEventListener('click',()=>{seek(10);showChrome();});
+        uiSpeed.addEventListener('change',()=>{speed.value=uiSpeed.value;video.playbackRate=Number(uiSpeed.value)||1;showChrome();});
+        settingsButton.addEventListener('click',()=>togglePane('all'));
+        sourceButton.addEventListener('click',()=>{if(!sourceButton.disabled)togglePane('source');});
+        audioButton.addEventListener('click',()=>{if(!audioButton.disabled)togglePane('audio');});
+        captionsButton.addEventListener('click',()=>{if(!captionsButton.disabled)togglePane('captions');});
+        el('settings-close').addEventListener('click',()=>{const button=paneMode==='source'?sourceButton:paneMode==='audio'?audioButton:paneMode==='captions'?captionsButton:settingsButton;closePane();button.focus();});
+        const downloadButton=el('download');
+        let downloadJob=null, savedVideoUrl=null;
+        const downloadPanel=document.createElement('div');
+        downloadPanel.style.cssText='position:absolute;top:12px;right:12px;z-index:100;background:#17121f;color:white;padding:12px;border-radius:8px;width:120px;max-width:85%;box-sizing:border-box;text-align:center;font:14px sans-serif;font-variant-numeric:tabular-nums;pointer-events:auto';
+        downloadPanel.hidden=true;
+        const downloadStatus=document.createElement('div');downloadStatus.setAttribute('role','status');
+        const saveVideo=document.createElement('a');saveVideo.textContent='Save Video';saveVideo.style.cssText='display:none;color:white;margin:8px 12px 0 0;text-decoration:underline';
+        const stopDownload=document.createElement('button');stopDownload.type='button';stopDownload.textContent='Cancel';
+        downloadPanel.append(downloadStatus,saveVideo,stopDownload);frame.append(downloadPanel);
+        function downloadState(text){downloadPanel.hidden=false;downloadStatus.textContent=text;}
+        function downloadPercent(n){const value=Math.max(0,Math.min(100,Math.floor(n)));downloadState(value+'%');downloadButton.title='Downloading '+value+'% — click to cancel';}
+        function clearSavedVideo(){if(savedVideoUrl)URL.revokeObjectURL(savedVideoUrl);savedVideoUrl=null;saveVideo.removeAttribute('href');saveVideo.style.display='none';}
+        stopDownload.addEventListener('click',()=>{if(downloadJob){downloadJob.abort();return;}clearSavedVideo();downloadPanel.hidden=true;});
+        function offerVideo(blob,name){if(!blob.size)throw Error('Merged file is empty.');clearSavedVideo();savedVideoUrl=URL.createObjectURL(blob);saveVideo.href=savedVideoUrl;saveVideo.download=name;saveVideo.style.display='inline-block';downloadState('100%');stopDownload.textContent='Close';}
+        saveVideo.addEventListener('click',()=>downloadState('Save requested — check browser downloads. Click Save Video again if needed.'));
+        window.addEventListener('pagehide',event=>{if(!event.persisted){downloadJob?.abort();clearSavedVideo();}});
+        const downloadBytes=(bytes)=> (bytes/1048576).toFixed(1)+' MB';
+        async function downloadHls(source,signal){
+            const limit=3000000000;
+            const get=async(url)=>{const r=await fetch(url,{signal,credentials:'same-origin'});if(!r.ok)throw Error('Download HTTP '+r.status);return r;};
+            let url=new URL(source,location.href),lines,audioUrl=null;
+            for(let depth=0;depth<4;depth++){
+                const r=await get(url);url=new URL(r.url||url);lines=(await r.text()).split(/\r?\n/).map(x=>x.trim());
+                if(lines[0]!=='#EXTM3U')throw Error('Invalid HLS playlist.');
+                if(lines.some(x=>/^#EXT-X-(?:SESSION-KEY|KEY):/i.test(x)&&!/METHOD=NONE(?:,|$)/i.test(x)))throw Error('Encrypted streams are not supported for download.');
+                const variants=[];
+                for(let i=0;i<lines.length;i++)if(lines[i].startsWith('#EXT-X-STREAM-INF:')){
+                    const next=lines.slice(i+1).find(x=>x&&!x.startsWith('#'));
+                    if(next)variants.push({url:new URL(next,url),group:lines[i].match(/(?:[:,])AUDIO="([^"]+)"/)?.[1],rate:Number(lines[i].match(/(?:[:,])BANDWIDTH=(\d+)/)?.[1]||Infinity)});
+                }
+                if(!lines.some(x=>x.startsWith('#EXT-X-STREAM-INF:')))break;
+                if(!variants.length)throw Error('Separate audio renditions require server-side merging.');
+                variants.sort((a,b)=>a.rate-b.rate);const chosen=variants[0];
+                if(chosen.group){const renditions=lines.filter(x=>x.startsWith('#EXT-X-MEDIA:')&&/TYPE=AUDIO(?:,|$)/.test(x)&&x.match(/GROUP-ID="([^"]+)"/)?.[1]===chosen.group);renditions.sort((a,b)=>Number(/LANGUAGE="en(?:[-"][^,]*)?"|NAME="English/i.test(b))-Number(/LANGUAGE="en(?:[-"][^,]*)?"|NAME="English/i.test(a)));const uri=renditions[0]?.match(/URI="([^"]+)"/)?.[1];if(uri)audioUrl=new URL(uri,url);}
+                url=chosen.url;lines=null;
+            }
+            if(!lines||!lines.includes('#EXT-X-ENDLIST'))throw Error('Only completed on-demand playlists can be downloaded.');
+            if(lines.some(x=>/^#EXT-X-(?:BYTERANGE|DISCONTINUITY|GAP|I-FRAMES-ONLY)/.test(x)))throw Error('This playlist requires server-side merging.');
+            const maps=lines.filter(x=>x.startsWith('#EXT-X-MAP:'));
+            if(maps.length>1||maps.some(x=>/BYTERANGE/.test(x)))throw Error('This initialization layout requires server-side merging.');
+            const segments=lines.filter(x=>x&&!x.startsWith('#'));
+            if(!segments.length||segments.length>20000)throw Error('Invalid or oversized playlist.');
+            const init=maps[0]?.match(/URI="([^"]+)"/)?.[1];
+            if(maps.length&&!init)throw Error('Invalid initialization segment.');
+            if(init)segments.unshift(init);
+            const chunks=[];let bytes=0;
+            for(let i=0;i<segments.length;i++){
+                const target=new URL(segments[i],url);if(!['https:','http:'].includes(target.protocol))throw Error('Unsupported segment URL.');
+                const r=await get(target);const reader=r.body?.getReader();if(!reader)throw Error('Streaming download unavailable.');
+                while(true){const part=await reader.read();if(part.done)break;bytes+=part.value.byteLength;if(bytes>limit){await reader.cancel();throw Error('Download exceeds the 3 GB limit.');}chunks.push(part.value);}
+                downloadPercent((i+1)*(audioUrl?65:100)/segments.length);
+            }
+            if(audioUrl){
+                const ar=await get(audioUrl);const al=(await ar.text()).split(/\r?\n/).map(x=>x.trim());
+                if(al[0]!=='#EXTM3U'||!al.includes('#EXT-X-ENDLIST')||al.some(x=>/^#EXT-X-(?:KEY|SESSION-KEY|BYTERANGE|DISCONTINUITY|GAP):/.test(x)))throw Error('Unsupported or encrypted audio playlist.');
+                const am=al.filter(x=>x.startsWith('#EXT-X-MAP:'));if(am.length>1||am.some(x=>/BYTERANGE/.test(x)))throw Error('Unsupported audio initialization.');
+                const ai=am[0]?.match(/URI="([^"]+)"/)?.[1];if(am.length&&!ai)throw Error('Invalid audio initialization.');
+                const as=al.filter(x=>x&&!x.startsWith('#'));if(!as.length||as.length>20000)throw Error('Invalid audio playlist.');if(ai)as.unshift(ai);
+                const ac=[];for(let i=0;i<as.length;i++){const r=await get(new URL(as[i],ar.url||audioUrl));const rd=r.body.getReader();while(true){const q=await rd.read();if(q.done)break;bytes+=q.value.byteLength;if(bytes>limit){await rd.cancel();throw Error('Combined download exceeds the 3 GB limit.');}ac.push(q.value);}downloadPercent(65+(i+1)*20/as.length);}
+                downloadPercent(85);
+                const base='https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/esm/';
+                const {FFmpeg}=await import(base+'index.js');const ff=new FFmpeg();ff.on('progress',({progress})=>{if(Number.isFinite(progress))downloadPercent(85+Math.max(0,Math.min(1,progress))*14);});
+                const worker=URL.createObjectURL(new Blob(['import '+JSON.stringify(base+'worker.js')+';'],{type:'text/javascript'}));
+                const abort=()=>ff.terminate();signal.addEventListener('abort',abort,{once:true});
+                try{if(signal.aborted)throw Error('Cancelled');await ff.load({classWorkerURL:worker,coreURL:'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/esm/ffmpeg-core.js',wasmURL:'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/esm/ffmpeg-core.wasm'});
+                downloadPercent(85);await ff.writeFile('video',new Uint8Array(await new Blob(chunks).arrayBuffer()));await ff.writeFile('audio',new Uint8Array(await new Blob(ac).arrayBuffer()));
+                downloadPercent(85);const code=await ff.exec(['-i','video','-i','audio','-map','0:v:0','-map','1:a:0','-c','copy','output.mp4']);if(code!==0)throw Error('MP4 merging failed: incompatible codecs.');
+                const data=await ff.readFile('output.mp4');if(signal.aborted)throw Error('Cancelled');offerVideo(new Blob([data],{type:'video/mp4'}),'GameChanger-video.mp4');
+                }finally{signal.removeEventListener('abort',abort);ff.terminate();URL.revokeObjectURL(worker);}return;
+            }
+            offerVideo(new Blob(chunks,{type:init?'video/mp4':'video/mp2t'}),'GameChanger-video.'+(init?'mp4':'ts'));
+        }
+        downloadButton.addEventListener('click',async()=>{
+            if(downloadJob){downloadJob.abort();return;}
+            if(!current||!active||!started){window.alert('Start playback before downloading.');return;}
+            const source=new URL(current.dataset.url,location.href);
+            if(engine==='hls'||detected(source,current.dataset.mime)==='hls'){
+                const job=new AbortController();downloadJob=job;const original=downloadButton.innerHTML, title=downloadButton.title, label=downloadButton.getAttribute('aria-label');
+                clearSavedVideo();stopDownload.textContent='Cancel';downloadPercent(0);downloadButton.title='Downloading — click to cancel';
+                try{await downloadHls(current.dataset.playbackUrl||active,job.signal);}catch(e){downloadState(job.signal.aborted?'Download cancelled.':'Download failed: '+(e.message||String(e)));stopDownload.textContent='Close';}
+                finally{downloadJob=null;downloadButton.innerHTML=original;downloadButton.title=title;if(label===null)downloadButton.removeAttribute('aria-label');else downloadButton.setAttribute('aria-label',label);}
+                return;
+            }
+            if(engine!=='native'||detected(source,current.dataset.mime)!=='native'||!knownDirect(source,current.dataset.mime)){
+                window.alert('This format requires server-side merging.');return;
+            }
+            const url=new URL(active,location.href);
+            if(url.origin===location.origin&&url.searchParams.get('view')==='media')url.searchParams.set('download','1');
+            const link=document.createElement('a');link.href=url.href;link.download='';link.target='_blank';link.rel='noopener noreferrer';
+            document.body.append(link);link.click();link.remove();
+        });
+        // Export the active HTTP media route, never a MediaSource blob.
+        function externalMedia(){
+            if(!current||!active)throw Error('Select a video source first.');
+            const url=new URL(active,location.href);
+            if(!['https:','http:'].includes(url.protocol)||url.username||url.password)throw Error('No transferable video URL.');
+            return url.href;
+        }
+        function externalPlaybackUrl(){
+            if(!current||!active)throw Error('Select a video source first.');
+            if(!current.dataset.externalUrl)throw Error(current.dataset.externalError||'Unable to create protected playback ticket.');
+            const url=new URL(current.dataset.externalUrl,location.origin);
+            // The browser's visible origin is authoritative behind TLS reverse proxies.
+            url.protocol=location.protocol;url.host=location.host;
+            if(url.origin!==location.origin||! /\/stream\.php(?:\/[^/]+)?$/.test(url.pathname)||!url.searchParams.get('ticket'))throw Error('Invalid protected playback route.');
+            return url.href;
+        }
+        const externalStatus=el('external-status'),externalInput=el('external-url');
+        el('external').addEventListener('click',()=>{
+            try{externalInput.value=externalPlaybackUrl();externalStatus.textContent='Open the named M3U playlist in VLC to retain the title. Raw URLs may display the ticket instead.';togglePane('external');}
+            catch(e){window.alert(e.message);}
+        });
+        el('vlc').addEventListener('click',()=>{
+            try{const url=externalPlaybackUrl();externalInput.value=url;el('m3u').click();externalStatus.textContent='Open '+externalPlaylistFilename(externalPageTitle())+' with VLC to retain the title.';}catch(e){externalStatus.textContent=e.message;}
+        });
+        el('m3u').addEventListener('click',()=>{
+            try{const url=externalPlaybackUrl();externalInput.value=url;
+                const playlistTitle=externalPageTitle(),playlistFilename=externalPlaylistFilename(playlistTitle);
+                const playlist=new Blob(['#EXTM3U\r\n#EXTINF:-1,'+playlistTitle+'\r\n#EXTVLCOPT:meta-title='+playlistTitle+'\r\n'+url+'\r\n'],{type:'audio/x-mpegurl;charset=utf-8'});
+                const object=URL.createObjectURL(playlist),link=document.createElement('a');link.href=object;link.download=playlistFilename;document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(object),60000);externalStatus.textContent='Open the downloaded M3U in VLC, PotPlayer or MPV.';
+            }catch(e){externalStatus.textContent=e.message;}
+        });
+        el('copy-url').addEventListener('click',async()=>{
+            try{externalInput.value=externalPlaybackUrl();await navigator.clipboard.writeText(externalInput.value);externalStatus.textContent='Copied raw URL. VLC may display the ticket instead of the title; use the named M3U for title metadata.';}catch(e){externalInput.focus();externalInput.select();externalStatus.textContent='Press Ctrl+C to copy the selected URL.';}
+        });
+        // Google Cast default media receiver; native Remote Playback is a fallback.
+        let castReady=false;
+        const castButton=el('cast');
+        // The local chrome variable is a DOM element; use window.chrome for Cast SDK.
+        window.__onGCastApiAvailable=available=>{
+            if(!available)return;
+            try{window.cast.framework.CastContext.getInstance().setOptions({receiverApplicationId:window.chrome.cast.media.DEFAULT_MEDIA_RECEIVER_APP_ID,autoJoinPolicy:window.chrome.cast.AutoJoinPolicy.ORIGIN_SCOPED});castReady=true;}catch{}
+        };
+        const castScript=document.createElement('script');castScript.nonce=scriptNonce;castScript.async=true;castScript.src='https://www.gstatic.com/cv/js/sender/v1/cast_sender.js?loadCastFramework=1';document.head.append(castScript);
+        castButton.addEventListener('click',async()=>{
+            try{
+                const url=externalMedia();
+                if(castReady){
+                    const ctx=window.cast.framework.CastContext.getInstance();
+                    if(!ctx.getCurrentSession())await ctx.requestSession();
+                    const session=ctx.getCurrentSession();if(!session)return;
+                    const mime=engine==='hls'?'application/vnd.apple.mpegurl':engine==='dash'?'application/dash+xml':engine==='ts'?'video/mp2t':(current.dataset.mime||'video/mp4');
+                    const media=new window.chrome.cast.media.MediaInfo(url,mime);media.streamType=window.chrome.cast.media.StreamType.BUFFERED;
+                    const request=new window.chrome.cast.media.LoadRequest(media);request.currentTime=Number(video.currentTime)||0;request.autoplay=true;
+                    await session.loadMedia(request);video.pause();return;
+                }
+                if(video.remote&&typeof video.remote.prompt==='function'){await video.remote.prompt();return;}
+                if(typeof video.webkitShowPlaybackTargetPicker==='function'){video.webkitShowPlaybackTargetPicker();return;}
+                throw Error('Casting unavailable. Use Chrome or Edge with a compatible Cast receiver, or your browser’s Cast menu.');
+            }catch(e){window.alert('Cast: '+(e.message||String(e)));}
+        });
+        full.addEventListener('click',()=>void toggleFullscreen());
+        document.addEventListener('fullscreenchange',refreshFullscreen);
+        document.addEventListener('webkitfullscreenchange',refreshFullscreen);
+        document.addEventListener('keydown',event=>{
+            if(event.altKey||event.ctrlKey||event.metaKey||event.shiftKey||event.target?.matches?.('input,select,button,textarea,[contenteditable]'))return;
+            if(status.dataset.silent!=='1'&&!frame.contains(event.target))return;
+            const key=event.key.toLowerCase();
+            if(key===' '||key==='k'){event.preventDefault();togglePlayback();}
+            else if(key==='arrowleft'){event.preventDefault();seek(-10);showChrome();}
+            else if(key==='arrowright'){event.preventDefault();seek(10);showChrome();}
+            else if(key==='m'){event.preventDefault();toggleMute();}
+            else if(key==='f'){event.preventDefault();void toggleFullscreen();}
+            else if(key==='escape'&&!pane.hidden)closePane();
+        });
+        // Pointer activation should not retain focus and prevent mouse idle hide.
+        ui.addEventListener('click',event=>{if(event.detail>0&&event.target.closest('button,a'))event.target.closest('button,a').blur();});
+        ui.classList.add('gc-busy');video.controls=false;ui.hidden=false;frame.classList.add('gc-embed-ready');updateButtons();updateProgress();refreshTracks();showChrome();
+        return {setStatus,setBackend,refreshTracks,setSource:refreshSources,clear(){clearTimeout(hideTimer);backend=null;}};
+    }
+    const embedUI=setupEmbedControls();
+    function report(message,terminal=false){
+        const silent=status.dataset.silent==='1';
+        status.classList.toggle('playback-failed',silent&&terminal);
+        status.textContent=silent&&terminal?'No available source could be played.':message;
+        embedUI?.setStatus(message,terminal);
+    }
+    function shortCode(value){return String(value??'').replace(/[^a-z0-9_.-]/gi,'').slice(0,60);}
+    function streamHint(kind,mime,rawUrl){
+        const declared=String(mime||'').split(';',1)[0].trim();
+        if(kind==='hls')return 'application/vnd.apple.mpegurl';
+        if(kind==='dash')return 'application/dash+xml';
+        if(kind==='ts')return 'video/mp2t';
+        if(kind==='flv')return 'video/x-flv';
+        if(declared&&declared.toLowerCase()!=='application/octet-stream')return declared;
+        try{const path=new URL(rawUrl).pathname.toLowerCase();if(/\.(mp4|m4v)$/.test(path))return 'video/mp4';if(/\.mkv$/.test(path))return 'video/x-matroska';if(/\.webm$/.test(path))return 'video/webm';}catch{}
+        return '';
+    }
+    // Android's GameChanger bot exposes GCStreamProbe inside its playback WebView.
+    // Announce the exact selected/failover URL instead of making the bot infer it
+    // from MediaSource blobs. Normal browsers simply receive the DOM event.
+    let lastPublishedRun=-1;
+    function protectedStream(button){
+        try{
+            const url=new URL(button.dataset.externalUrl,location.href);
+            if(!/\/stream\.php(?:\/[^/]+)?$/.test(url.pathname)||!url.searchParams.get('ticket'))return null;
+            url.protocol=location.protocol;url.host=location.host;
+            if(url.origin!==location.origin||url.username||url.password)return null;
+            url.pathname=url.pathname.replace(/(\/stream\.php)\/.*$/,'$1');
+            return url;
+        }catch{return null;}
+    }
+    function offerNative(button,kind,source){
+        const bridge=window.GCStreamProbe;
+        if(!bridge||typeof bridge.report!=='function'||kind==='dash'||kind==='flv')return null;
+        const url=protectedStream(button);
+        if(!url||url.protocol!=='https:')return null;
+        let mime=streamHint(kind,button.dataset.mime,source.href).toLowerCase();
+        if(kind==='native'&&/\.(mp4|m4v)$/i.test(source.pathname))mime='video/mp4';
+        if(!['video/mp4','video/mp2t','application/vnd.apple.mpegurl'].includes(mime))return null;
+        try{bridge.report(url.href,mime);return url.href;}catch{return null;}
+    }
+    function publishStream(rawUrl,mime,kind,language,phase){
+        // Do not announce speculative sources to native WebView bridges.
+        if(phase!=='playing'||!started||failure||resetting||!current||video.readyState<2)return;
+        let url;
+        try{url=new URL(rawUrl,location.href);if(url.protocol!=='https:')return;}catch{return;}
+        const hint=streamHint(kind,mime,current?.dataset.url||url.href);
+        // Native playback does not share the WebView PHP session. Use the
+        // existing independently authorized gateway ticket, not the browser URL.
+        // DASH remains direct because the gateway does not rewrite MPD children.
+        if(kind!=='dash'){
+            url=protectedStream(current);
+            if(!url)return;
+        }else if(current.dataset.directAllowed!=='1')return;
+        if(lastPublishedRun===run)return;
+        lastPublishedRun=run;
+        const detail={url:url.href,mime:hint,engine:String(kind||'native'),language:String(language||'Unknown').slice(0,80),phase:String(phase||'selected')};
+        const frame=document.getElementById('gc-player-frame');
+        if(frame){frame.dataset.gcStreamUrl=detail.url;frame.dataset.gcStreamMime=detail.mime;frame.dataset.gcStreamEngine=detail.engine;}
+        try{document.dispatchEvent(new CustomEvent('gamechanger:stream',{detail}));}catch{}
+        try{window.postMessage({type:'gamechanger-stream',...detail},location.origin);}catch{}
+        try{if(window.GCStreamProbe&&typeof window.GCStreamProbe.report==='function')window.GCStreamProbe.report(detail.url,detail.mime||detail.engine);}catch{}
+    }
+    function library(which){
+        const config=libraries[which];
+        if(window[config.global])return Promise.resolve(window[config.global]);
+        if(pending.has(which))return pending.get(which);
+        const promise=new Promise((resolve,reject)=>{
+            const script=document.createElement('script');
+            script.src=config.url;script.nonce=scriptNonce;script.async=true;
+            script.crossOrigin='anonymous';script.referrerPolicy='no-referrer';
+            const timeout=setTimeout(()=>finish(false),15000);
+            function finish(ok){
+                clearTimeout(timeout);script.onload=script.onerror=null;
+                if(ok&&window[config.global])resolve(window[config.global]);
+                else{script.remove();reject(new Error(which.toUpperCase()+' playback library could not load. Check Internet access and reload.'));}
+            }
+            script.onload=()=>finish(true);script.onerror=()=>finish(false);
+            document.head.appendChild(script);
+        });
+        pending.set(which,promise);
+        promise.catch(()=>pending.delete(which));
+        return promise;
+    }
+    function detected(url,mime){
+        let path=url.pathname.toLowerCase();
+        try{path=decodeURIComponent(path);}catch{}
+        const hint=String(mime||'').toLowerCase();
+        if(/\.m3u8?(?:\/|$)/.test(path)||/mpegurl|vnd\.apple\.mpegurl/.test(hint))return 'hls';
+        if(/\.mpd(?:\/|$)/.test(path)||/dash\+xml/.test(hint))return 'dash';
+        if(/\.(?:ts|m2ts|mts)(?:\/|$)/.test(path)||/mp2t/.test(hint))return 'ts';
+        if(/\.flv(?:\/|$)/.test(path)||/x-flv/.test(hint))return 'flv';
+        const format=(url.searchParams.get('format')||url.searchParams.get('type')||'').toLowerCase();
+        if(['hls','m3u8'].includes(format))return 'hls';
+        if(['dash','mpd'].includes(format))return 'dash';
+        if(['ts','mpegts','m2ts'].includes(format))return 'ts';
+        if(format==='flv')return 'flv';
+        return 'native';
+    }
+    function knownDirect(url,mime){
+        let path=url.pathname.toLowerCase();
+        try{path=decodeURIComponent(path);}catch{}
+        const type=String(mime||'').toLowerCase().split(';',1)[0].trim();
+        return /\.(?:mp4|m4v|webm|ogv|ogg|mov|mkv|avi|mp3|m4a|wav|flac)(?:\/|$)/.test(path)
+            ||/^(?:video\/(?:mp4|webm|ogg|quicktime|x-matroska|x-msvideo)|audio\/(?:mpeg|mp4|ogg|wav|flac))$/.test(type);
+    }
+    function reset(){
+        resetting=true;clearTimeout(timer);clearTimeout(stallTimer);clearTimeout(nextTimer);timer=stallTimer=nextTimer=null;
+        opaqueHlsFallback=false;reported=null;
+        embedUI?.clear();
+        if(destroy){try{destroy();}catch{}destroy=null;}
+        video.pause();video.removeAttribute('src');video.load();
+        embedUI?.setBackend('native',null);
+        started=false;failure=false;resetting=false;
+    }
+    function rememberPosition(){
+        if(Number.isFinite(video.currentTime)&&video.currentTime>0&&started)lastPosition=video.currentTime;
+        return Math.max(0,lastPosition,resumeAt);
+    }
+    function nextSource(){
+        const n=buttons.indexOf(current);
+        const order=buttons.slice(n+1).concat(buttons.slice(0,n+1));
+        return order.find(b=>!attempted.has(b))||null;
+    }
+    function fail(message,id){
+        if(id!==run||failure)return;
+        if(current&&directRoute&&!routeTried.has(current)){
+            const button=current,position=rememberPosition();routeTried.add(button);
+            report('Direct playback failed; trying the signed media gateway…');
+            void open(button,position,false,engine,false,true);return;
+        }
+        failure=true;clearTimeout(timer);clearTimeout(stallTimer);
+        timer=stallTimer=null;
+        const next=autoSwitch.checked?nextSource():null;
+        if(next){
+            const position=rememberPosition();
+            report(message+' Switching to the next source ('+(attempted.size+1)+'/'+buttons.length+')…');
+            nextTimer=setTimeout(()=>{
+                if(id!==run||!failure)return;
+                if(!autoSwitch.checked){report(message+' Auto switch disabled. Choose a source or retry.');return;}
+                engineSelect.value='auto';void open(next,position,false);
+            },800);
+        }else{
+            report(message+(autoSwitch.checked?' All available sources have been tried.':' Auto switch is off.')+' Choose another engine or retry.',true);
+        }
+    }
+    function startStallWatch(){
+        if(stallTimer||!current||resetting||failure||video.paused||video.ended)return;
+        const id=run;
+        stallTimer=setTimeout(()=>{
+            stallTimer=null;
+            if(id===run&&!video.paused&&!video.ended&&!failure)fail('Playback stalled for 25 seconds.',id);
+        },25000);
+    }
+    function restorePosition(){
+        if(!resumeAt||!Number.isFinite(video.duration)||video.duration<=0)return;
+        try{
+            const target=Math.min(resumeAt,Math.max(0,video.duration-0.5));
+            // Seek only when metadata is available. Some sources cannot seek.
+            video.currentTime=target;lastPosition=target;resumeAt=0;
+        }catch{}
+    }
+    function tryOpaqueHls(id){
+        if(id!==run||failure||started||engine!=='native'||!opaqueHlsFallback||!current)return false;
+        opaqueHlsFallback=false;
+        const button=current,position=rememberPosition();
+        report('Trying HLS for this extensionless source…');
+        // One alternate format attempt, not another authorization attempt.
+        void open(button,position,false,'hls');
+        return true;
+    }
+    async function tryPlay(id){
+        if(id!==run||failure)return;
+        try{await video.play();}
+        catch(e){
+            if(id!==run||failure)return;
+            if(e?.name==='NotAllowedError'){clearTimeout(timer);timer=null;report('Ready — press Play in the video player.');}
+            else if(e?.name==='NotSupportedError'){if(!tryOpaqueHls(id))fail('This browser cannot open the selected source.',id);}
+            else if(e?.name!=='AbortError')report('Press Play or wait for the selected source to load.');
+        }
+    }
+    function connectNative(url,id){
+        if(id!==run)return;
+        video.src=url;video.load();void tryPlay(id);
+    }
+    async function open(button,position=0,newCycle=true,forcedEngine=null,manualLanguage=false,forceGateway=false){
+        const id=++run;reset();current=button;
+        embedUI?.setSource();
+        if(newCycle){attempted=new Set();routeTried=new Set();}attempted.add(button);
+        resumeAt=Math.max(0,Number(position)||0);lastPosition=resumeAt;
+        buttons.forEach(b=>{b.classList.toggle('secondary',b!==button);b.setAttribute('aria-pressed',String(b===button));});
+        retry.disabled=false;back.disabled=false;forward.disabled=false;
+        let sourceUrl,url;
+        try{
+            sourceUrl=new URL(button.dataset.url);
+            url=new URL(button.dataset.playbackUrl||button.dataset.url,location.href);
+            if(sourceUrl.protocol!=='https:'||sourceUrl.username||sourceUrl.password||url.username||url.password)throw new Error();
+            if(url.origin!==location.origin&&url.protocol!=='https:')throw new Error();
+        }
+        catch{fail('The source does not have a valid HTTPS video URL.',id);return;}
+        const selected=engineSelect.value;
+        engine=forcedEngine||(selected==='auto'?detected(sourceUrl,button.dataset.mime):selected);
+        directRoute=!forceGateway&&!routeTried.has(button)&&button.dataset.directAllowed==='1'&&url.href!==sourceUrl.href;
+        active=directRoute?sourceUrl.href:url.href;
+        // Android destroys this document at native READY. Until then avoid
+        // competing with the native reader for the same provider connection.
+        if(window.GCStreamProbe&&engine!=='dash'){
+            const external=protectedStream(button);
+            if(external){active=external.href;directRoute=false;}
+            const offered=!forcedEngine&&selected==='auto'&&offerNative(button,engine,sourceUrl);
+            if(offered){
+                report('Opening Android player…');
+                await new Promise(resolve=>{timer=setTimeout(resolve,9000);});
+                if(id!==run||failure)return;
+                timer=null;
+                // A rejected candidate is blacklisted by the app. Give the
+                // next ranked source a chance before falling back to WebView.
+                const next=attempted.size===1&&autoSwitch.checked&&nextSource();
+                if(next)return open(next,position,false);
+            }
+        }
+        reported=active;
+        // Signed or one-use URLs must not be consumed by a HEAD probe.
+        // Unknown formats use native playback, then one HLS format fallback.
+        if(!forcedEngine&&selected==='auto'&&engine==='native'&&!knownDirect(sourceUrl,button.dataset.mime))opaqueHlsFallback=true;
+        const language=String(button.dataset.language||'Unknown').slice(0,80);
+        report(manualLanguage?'Loading selected language: '+language+'…':'Opening source '+(buttons.indexOf(button)+1)+'/'+buttons.length+' · '+engine.toUpperCase()+'…');
+        const startupTimeout=directRoute?20000:(url.origin===location.origin?95000:(embedUI?25000:35000));
+        timer=setTimeout(()=>{if(id===run&&!started&&!failure)fail('The source did not start within '+(startupTimeout/1000)+' seconds.',id);},startupTimeout);
+        try{
+            if(engine==='native'){connectNative(active,id);return;}
+            if(engine==='hls'){
+                // Native HLS is preferred on platforms that expose it.
+                if(!forcedEngine&&!window.MediaSource&&!window.ManagedMediaSource&&(video.canPlayType('application/vnd.apple.mpegurl')||video.canPlayType('application/x-mpegURL'))){
+                    connectNative(active,id);return;
+                }
+                const Hls=await library('hls');if(id!==run)return;
+                if(!Hls.isSupported()){if(video.canPlayType('application/vnd.apple.mpegurl')||video.canPlayType('application/x-mpegURL')){connectNative(active,id);return;}throw new Error('This browser does not support HLS media extensions.');}
+                const h=new Hls({
+                    enableWorker:true,enableSoftwareAES:true,lowLatencyMode:false,enableCEA708Captions:true,enableWebVTT:true,renderTextTracksNatively:true,
+                    backBufferLength:30,maxBufferLength:50,maxMaxBufferLength:80,maxBufferHole:0.5,
+                    appendErrorMaxRetry:3,nudgeMaxRetry:5,manifestLoadingTimeOut:directRoute?18000:85000,manifestLoadingMaxRetry:1,
+                    fragLoadPolicy:{default:{maxTimeToFirstByteMs:10000,maxLoadTimeMs:30000,
+                        timeoutRetry:{maxNumRetry:2,retryDelayMs:500,maxRetryDelayMs:15000},
+                        errorRetry:{maxNumRetry:2,retryDelayMs:1000,maxRetryDelayMs:15000}}}
+                });
+                destroy=()=>h.destroy();
+                let recovered=false;
+                h.on(Hls.Events.ERROR,(_event,data)=>{
+                    if(id!==run||!data.fatal)return;
+                    if(data.type===Hls.ErrorTypes.MEDIA_ERROR&&!recovered){recovered=true;h.recoverMediaError();return;}
+                    const http=Number(data.response?.code||0);
+                    fail('HLS failed ('+shortCode(data.details||data.type||'error')+(http?' / HTTP '+http:'')+'). Check source availability, gateway access and browser codecs.',id);
+                });
+                h.on(Hls.Events.MANIFEST_PARSED,()=>{if(id!==run)return;embedUI?.setBackend('hls',h);void tryPlay(id);});
+                if(embedUI)for(const event of [Hls.Events.AUDIO_TRACKS_UPDATED,Hls.Events.SUBTITLE_TRACKS_UPDATED,Hls.Events.LEVELS_UPDATED,Hls.Events.AUDIO_TRACK_SWITCHED,Hls.Events.SUBTITLE_TRACK_SWITCH,Hls.Events.LEVEL_LOADED,Hls.Events.NON_NATIVE_TEXT_TRACKS_FOUND])if(event)h.on(event,()=>{if(id===run)embedUI.refreshTracks();});
+                h.loadSource(active);h.attachMedia(video);return;
+            }
+            if(engine==='dash'){
+                const dash=await library('dash');if(id!==run)return;
+                if(!window.MediaSource&&!window.ManagedMediaSource)throw new Error('This browser does not support DASH media extensions.');
+                const player=dash.MediaPlayer().create();
+                destroy=()=>player.reset();
+                player.on(dash.MediaPlayer.events.ERROR,e=>fail('DASH playback failed (code '+(shortCode(e?.error?.code)||'unknown')+'). Check provider CORS and codec support.',id));
+                player.on(dash.MediaPlayer.events.STREAM_INITIALIZED,()=>{if(id!==run)return;embedUI?.setBackend('dash',player);void tryPlay(id);});
+                if(embedUI)for(const event of [dash.MediaPlayer.events.TEXT_TRACKS_ADDED,dash.MediaPlayer.events.TRACK_CHANGE_RENDERED,dash.MediaPlayer.events.PERIOD_SWITCH_COMPLETED])if(event)player.on(event,()=>{if(id===run)embedUI.refreshTracks();});
+                player.initialize(video,active,false);return;
+            }
+            if(engine==='ts'||engine==='flv'){
+                const mpegts=await library('ts');if(id!==run)return;
+                if(!mpegts.isSupported())throw new Error('This browser does not support transport-stream media extensions.');
+                const player=mpegts.createPlayer({type:engine==='flv'?'flv':'mpegts',isLive:false,url:active},{enableWorker:false});
+                destroy=()=>{try{player.unload();}catch{}try{player.detachMediaElement();}catch{}player.destroy();};
+                player.on(mpegts.Events.ERROR,(type,detail)=>fail('Transport-stream playback failed ('+shortCode(type)+' / '+shortCode(detail)+'). Check gateway access and codec support.',id));
+                player.attachMediaElement(video);player.load();void tryPlay(id);return;
+            }
+            throw new Error('Unsupported playback engine.');
+        }catch(e){if(id===run)fail(e instanceof Error?e.message:'Unable to initialize the playback engine.',id);}
+    }
+    buttons.forEach(button=>button.addEventListener('click',()=>void open(button,rememberPosition(),true)));
+    retry.addEventListener('click',()=>{if(current){if(embedUI&&status.dataset.silent==='1'){engineSelect.value='auto';void open(buttons[0],rememberPosition(),true);}else void open(current,rememberPosition(),true);}});
+    engineSelect.addEventListener('change',()=>{if(current)void open(current,rememberPosition(),true);});
+    function seek(delta){
+        if(!Number.isFinite(video.currentTime))return;
+        try{
+            let target=Math.max(0,video.currentTime+delta);
+            if(Number.isFinite(video.duration))target=Math.min(video.duration,target);
+            else if(video.seekable.length)target=Math.max(video.seekable.start(0),Math.min(video.seekable.end(video.seekable.length-1),target));
+            video.currentTime=target;
+        }catch{}
+    }
+    back.addEventListener('click',()=>seek(-10));forward.addEventListener('click',()=>seek(10));
+    speed.addEventListener('change',()=>{video.playbackRate=Number(speed.value)||1;const uiSpeed=document.getElementById('gc-embed-speed');if(uiSpeed)uiSpeed.value=speed.value;});
+    video.addEventListener('loadedmetadata',()=>{video.playbackRate=Number(speed.value)||1;restorePosition();});
+    video.addEventListener('canplay',()=>{if(!resetting){restorePosition();if(!video.paused&&video.readyState>=3&&started)report('Playing source '+(buttons.indexOf(current)+1)+'/'+buttons.length+' · '+engine.toUpperCase());}});
+    video.addEventListener('timeupdate',()=>{if(!resetting&&started&&Number.isFinite(video.currentTime)&&video.currentTime!==lastPosition){lastPosition=video.currentTime;clearTimeout(stallTimer);stallTimer=null;if(!video.paused&&video.readyState>=3&&status.textContent.startsWith('Buffering'))report('Playing source '+(buttons.indexOf(current)+1)+'/'+buttons.length+' · '+engine.toUpperCase());}});
+    video.addEventListener('playing',()=>{if(!current||resetting)return;started=true;failure=false;clearTimeout(timer);clearTimeout(stallTimer);clearTimeout(nextTimer);timer=stallTimer=nextTimer=null;restorePosition();publishStream(reported||active,current.dataset.mime||'',engine,current.dataset.language||'Unknown','playing');report('Playing source '+(buttons.indexOf(current)+1)+'/'+buttons.length+' · '+engine.toUpperCase());});
+    video.addEventListener('waiting',()=>{if(current&&!resetting&&!failure){report('Buffering · '+engine.toUpperCase()+'…');startStallWatch();}});
+    video.addEventListener('stalled',startStallWatch);
+    video.addEventListener('pause',()=>{if(current&&started&&!resetting&&!failure&&!video.ended){clearTimeout(stallTimer);stallTimer=null;report('Paused');}});
+    video.addEventListener('ended',()=>{clearTimeout(timer);clearTimeout(stallTimer);clearTimeout(nextTimer);timer=stallTimer=nextTimer=null;if(current)report('Playback ended.');});
+    video.addEventListener('error',()=>{
+        if(!current||resetting||failure||!video.error)return;
+        if(video.error.code===4&&tryOpaqueHls(run))return;
+        const errors={1:'Playback was interrupted',2:'Media network request failed',3:'The browser could not decode this video',4:'The browser does not support this source or the provider refused the media request'};
+        fail((errors[video.error.code]||'Media playback failed')+' (media error '+video.error.code+').',run);
+    });
+    window.addEventListener('pagehide',()=>{++run;reset();});
+    // PHP supplies sources ranked by language, then reported size.
+    const defaultSource=buttons[0];
+    if(defaultSource)void open(defaultSource,Number(video.parentNode?.dataset?.start)||0,true);
+})();
+</script>
+<script nonce="<?=gv_e($nonce)?>">
+(()=>{
+    'use strict';
+    if(document.body.classList.contains('player-only'))return;
+    if(document.body.classList.contains('gc-shell')){
+        const topbar=document.querySelector('.top'),menus=[...topbar.querySelectorAll('details')];
+        const shade=()=>topbar.classList.toggle('scrolled',scrollY>16);
+        shade();window.addEventListener('scroll',shade,{passive:true});
+        menus.forEach(menu=>menu.addEventListener('toggle',()=>{
+            if(menu.open){menus.forEach(m=>{if(m!==menu)m.open=false});menu.querySelector('input')?.focus()}
+        }));
+        document.addEventListener('click',e=>menus.forEach(m=>{if(!m.contains(e.target))m.open=false}));
+        document.addEventListener('keydown',e=>{if(e.key==='Escape')menus.forEach(m=>{if(m.open){m.open=false;m.querySelector('summary').focus()}})});
+    }
+    const side=document.querySelector('.gc-admin-side');
+    if(side){
+        const tabs=[...side.querySelectorAll('a[href^="#"]')];
+        const sections=tabs.map(a=>document.getElementById(a.hash.slice(1)));
+        let scheduled=false;
+        const highlight=()=>{
+            scheduled=false;
+            const edge=side.getBoundingClientRect().bottom;
+            const marker=side.offsetWidth>innerWidth*.6?edge+15:document.querySelector('.top').offsetHeight+50;
+            let active=0;
+            sections.forEach((s,i)=>{if(s&&s.getBoundingClientRect().top<=marker)active=i});
+            if(scrollY+innerHeight>=document.documentElement.scrollHeight-2){const target=tabs.findIndex(a=>a.hash===location.hash);active=target>=0&&sections[target].getBoundingClientRect().top>=marker-30?target:sections.length-1;}
+            const selected=tabs[active];
+            if(selected&&!selected.hasAttribute('aria-current')){
+                tabs.forEach(a=>a.removeAttribute('aria-current'));
+                selected.setAttribute('aria-current','location');
+                if(side.scrollWidth>side.clientWidth)side.scrollLeft=selected.offsetLeft-(side.clientWidth-selected.offsetWidth)/2;
+            }
+        };
+        const schedule=()=>{if(!scheduled){scheduled=true;requestAnimationFrame(highlight)}};
+        window.addEventListener('scroll',schedule,{passive:true});window.addEventListener('resize',schedule);window.addEventListener('hashchange',schedule);highlight();
+    }
+    const heroRoot=document.getElementById('gc-home-hero');
+    if(heroRoot){
+        const slides=[...heroRoot.querySelectorAll('.hero-slide')];
+        let currentSlide=0;
+        const selectSlide=index=>{
+            if(!slides.length)return;
+            currentSlide=(index+slides.length)%slides.length;
+            slides.forEach((slide,i)=>{slide.hidden=i!==currentSlide;});
+            document.getElementById('gc-count').textContent=String(currentSlide+1).padStart(2,'0')+' / '+String(slides.length).padStart(2,'0');
+        };
+        heroRoot.querySelector('#hero-prev')?.addEventListener('click',()=>selectSlide(currentSlide-1));
+        heroRoot.querySelector('#hero-next')?.addEventListener('click',()=>selectSlide(currentSlide+1));
+
+    }
+    const storageKey='vod-studio-my-list:'+location.pathname.replace(/\/(?:admin\/)?(?:index\.php)?$/,'/');
+    const read=()=>{try{const items=JSON.parse(localStorage.getItem(storageKey)||'[]');return Array.isArray(items)?items.filter(x=>x&&['movie','tv'].includes(x.type)&&Number.isSafeInteger(x.id)&&x.id>0&&typeof x.title==='string').slice(0,200):[];}catch{return [];}};
+    function save(items){try{localStorage.setItem(storageKey,JSON.stringify(items.slice(0,200)));return true;}catch{return false;}}
+    const toggles=[...document.querySelectorAll('.my-list-toggle')];
+    for(const button of toggles){
+        const entry={id:Number(button.dataset.id),type:button.dataset.type,title:button.dataset.title,year:button.dataset.year,image:button.dataset.image};
+        if(!Number.isSafeInteger(entry.id)||entry.id<=0||!['movie','tv'].includes(entry.type))continue;
+        const same=x=>x.id===entry.id&&x.type===entry.type;
+        const refresh=()=>{const added=read().some(same);button.textContent=added?'✓ My List':'+ My List';button.setAttribute('aria-pressed',String(added));};
+        refresh();
+        button.addEventListener('click',()=>{let all=read();all=all.some(same)?all.filter(x=>!same(x)):[entry,...all];if(save(all))refresh();else button.textContent='Unable to save';});
+    }
+    const grid=document.getElementById('my-list-grid'),empty=document.getElementById('my-list-empty');
+    if(!grid)return;
+    const items=read();
+    if(empty)empty.hidden=items.length>0;
+    for(const item of items){
+        const a=document.createElement('a');a.className='poster-card';
+        const href=new URL(grid.dataset.base,location.origin);href.searchParams.set('view','title');href.searchParams.set('type',item.type);href.searchParams.set('id',String(item.id));a.href=href.href;
+        const poster=document.createElement('div');poster.className='poster-image';
+        if(typeof item.image==='string'&&/^https:\/\/image\.tmdb\.org\/t\/p\/w\d+\/[A-Za-z0-9_-]+\.(?:jpg|jpeg|png|webp)$/i.test(item.image)){
+            const img=document.createElement('img');img.loading='lazy';img.src=item.image;img.alt=item.title;poster.append(img);
+        }else{const fallback=document.createElement('span');fallback.className='no-poster';fallback.textContent=item.title;poster.append(fallback);}
+        const title=document.createElement('span');title.className='poster-title';title.textContent=item.title;
+        const year=document.createElement('span');year.className='poster-year';year.textContent=typeof item.year==='string'&&item.year?item.year:(item.type==='tv'?'Series':'Movie');
+        a.append(poster,title,year);grid.append(a);
+    }
+})();
+</script>
+</body>
+</html>
