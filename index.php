@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-const GV_VERSION = '1.0.112';
+const GV_VERSION = '1.0.113';
 const GV_ADDON_BATCH_SIZE = 8;
 const GV_STREAM_TIMEOUT = 30;
 const GV_STREAM_BUDGET = 65;
@@ -521,6 +521,29 @@ function gv_manifest_types(array $m): array {
     // Incomplete declarations, custom ID prefixes and omitted type lists must
     // not prevent an authorized add-on from being saved or queried.
     return $out?array_keys($out):['movie','series'];
+}
+function gv_bulk_addons(PDO $db,array $post): string {
+    $op=$post['bulk_op']??'';
+    if(!in_array($op,['enable','disable','delete','delete_all'],true))throw new GvError('Choose a bulk action.');
+    $remove=in_array($op,['delete','delete_all'],true);
+    if($remove&&($post['bulk_confirm']??'')!=='1')throw new GvError('Confirm deletion first.');
+    $ids=json_decode(gv_scalar($post['bulk_ids']??'',1000000),true,4);
+    if(!is_array($ids)||!$ids||!array_is_list($ids))throw new GvError('Select at least one add-on.');
+    foreach($ids as $id)if(!is_int($id)||$id<1)throw new GvError('Invalid selection.');
+    $ids=array_unique($ids,SORT_NUMERIC);sort($ids,SORT_NUMERIC);
+    $db->beginTransaction();
+    try{
+        $saved=array_map('intval',$db->query('SELECT id FROM addons ORDER BY id')->fetchAll(PDO::FETCH_COLUMN));
+        if(array_diff($ids,$saved)||($op==='delete_all'&&$ids!==$saved))
+            throw new GvError('The saved list changed. Review your selection and try again.');
+        foreach(array_chunk($ids,400) as $batch){
+            $marks=implode(',',array_fill(0,count($batch),'?'));
+            $sql=$remove?'DELETE FROM addons':'UPDATE addons SET enabled='.($op==='enable'?'1':'0');
+            $db->prepare($sql.' WHERE id IN ('.$marks.')')->execute($batch);
+        }
+        $db->commit();
+    }catch(Throwable $e){if($db->inTransaction())$db->rollBack();throw $e;}
+    return count($ids).(count($ids)===1?' add-on ':' add-ons ').($remove?'deleted.':($op==='enable'?'enabled.':'disabled.'));
 }
 function gv_addons(PDO $db): array { return $db->query('SELECT * FROM addons ORDER BY sort_order,id')->fetchAll(); }
 // Catalog descriptors are stored separately from credentials, so existing
@@ -2519,6 +2542,8 @@ if(($_SERVER['REQUEST_METHOD']??'GET')==='POST'){
                 $db->commit();
             }catch(Throwable $e){if($db->inTransaction())$db->rollBack();throw $e;}
             gv_flash('Add-on saved.');
+        }elseif($action==='addon_bulk'){
+            gv_flash(gv_bulk_addons($db,$_POST));
         }elseif($action==='addon_delete'){
             if(($_POST['confirm_delete']??'')!=='1')throw new GvError('Confirm add-on removal.');
             $id=gv_int($_POST['addon_id']??0,1,2147483647,0);if(!$id)throw new GvError('Invalid add-on.');
@@ -3812,6 +3837,18 @@ body.gc-cinematic{isolation:isolate}
 #admin-addons .addon-row .btn{min-height:36px;padding:8px 12px;font-size:13px}
 #admin-addons .state{display:inline-block;padding:3px 8px;border-radius:6px;background:#54c99b12;margin-top:5px;font-size:11px}
 #admin-addons .state.off{background:#ffffff0b}
+#admin-addons .addon-pick{display:flex;align-items:center;gap:10px;cursor:pointer}
+#admin-addons .addon-pick input{width:17px;height:17px;margin:0;flex:none;accent-color:#a66afa;cursor:pointer}
+#admin-addons .addon-row:has(.addon-pick input:checked){background:#a66afa10;border-color:#a66afa80}
+#admin-addons .addon-row>div:first-child{padding-left:27px}
+#admin-addons .addon-pick{margin-left:-27px}
+#addon-bulk{margin:16px 0 0;padding-top:14px;border-top:1px solid #ffffff1a;display:grid;gap:10px}
+#addon-bulk .bulk-line{display:flex;flex-wrap:wrap;align-items:center;gap:7px}
+#addon-bulk output{font-size:13px;color:#d6c6f1;margin-right:auto}
+#addon-bulk .btn{font-size:12px;min-height:35px;padding:7px 11px}
+#addon-bulk button:disabled{opacity:.45;cursor:default}
+#addon-bulk .bulk-all{margin-left:auto}
+@media(max-width:560px){#addon-bulk .bulk-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}#addon-bulk .bulk-all{margin:0}}
 #admin-addons textarea{min-height:86px;resize:vertical}
 @media(max-width:1050px){#admin-addons .gc-admin-addon-grid{grid-template-columns:1fr}}
 @media(max-width:560px){#admin-addons .card{padding:15px}#admin-addons .addon-row .btn-row{width:100%}}
@@ -3899,8 +3936,61 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
     <section class="card"><div class="section-title"><h2>Saved add-ons</h2><span class="gc-addon-count"><?=count($allAddons)?> total · <?=count(array_filter($allAddons,static fn($a)=>(int)$a['enabled']===1))?> enabled</span></div>
     <?php if(!$allAddons):?><p class="muted">No configured add-ons. Add a manifest using the form.</p><?php endif;?>
     <?php foreach($allAddons as $a):?>
-    <div class="addon-row"><div><strong><?=gv_e($a['name'])?></strong><div class="small muted"><?=gv_e(implode(' · ',json_decode($a['types'],true)?:[]))?></div><span class="state <?=((int)$a['enabled']?'':'off')?>"><?=((int)$a['enabled']?'Enabled':'Disabled')?></span></div><div class="btn-row"><a class="btn secondary" href="<?=gv_link(['view'=>'admin','edit'=>(int)$a['id']])?>#admin-addons">Edit</a><form method="post" class="mini"><input type="hidden" name="csrf" value="<?=gv_csrf()?>"><input type="hidden" name="action" value="addon_delete"><input type="hidden" name="addon_id" value="<?=(int)$a['id']?>"><label class="check"><input type="checkbox" name="confirm_delete" value="1" required>Confirm</label><button class="btn danger" type="submit">Remove</button></form></div></div>
-    <?php endforeach;?></section>
+    <div class="addon-row"><div><label class="addon-pick"><input type="checkbox" value="<?=(int)$a['id']?>" aria-label="Select <?=gv_e($a['name'])?>"><strong><?=gv_e($a['name'])?></strong></label><div class="small muted"><?=gv_e(implode(' · ',json_decode($a['types'],true)?:[]))?></div><span class="state <?=((int)$a['enabled']?'':'off')?>"><?=((int)$a['enabled']?'Enabled':'Disabled')?></span></div><div class="btn-row"><a class="btn secondary" href="<?=gv_link(['view'=>'admin','edit'=>(int)$a['id']])?>#admin-addons">Edit</a><form method="post" class="mini"><input type="hidden" name="csrf" value="<?=gv_csrf()?>"><input type="hidden" name="action" value="addon_delete"><input type="hidden" name="addon_id" value="<?=(int)$a['id']?>"><label class="check"><input type="checkbox" name="confirm_delete" value="1" required>Confirm</label><button class="btn danger" type="submit">Remove</button></form></div></div>
+    <?php endforeach;?>
+    <?php if($allAddons):?>
+    <form id="addon-bulk" method="post" aria-label="Bulk add-on actions">
+        <input type="hidden" name="csrf" value="<?=gv_csrf()?>">
+        <input type="hidden" name="action" value="addon_bulk">
+        <input type="hidden" name="bulk_ids"><input type="hidden" name="bulk_confirm">
+        <div class="bulk-line">
+            <output aria-live="polite">0 selected</output>
+            <button type="button" class="btn secondary" data-pick="all">Select all</button>
+            <button type="button" class="btn secondary" data-pick="none" disabled>Select none</button>
+        </div>
+        <div class="bulk-line bulk-actions">
+            <button class="btn secondary" name="bulk_op" value="enable" disabled>Enable selected</button>
+            <button class="btn secondary" name="bulk_op" value="disable" disabled>Disable selected</button>
+            <button class="btn danger" name="bulk_op" value="delete" disabled>Delete selected</button>
+            <button class="btn danger bulk-all" name="bulk_op" value="delete_all">Delete all</button>
+        </div>
+    </form>
+    <script nonce="<?=gv_e($nonce)?>">
+    (()=>{
+        const form=document.getElementById('addon-bulk');
+        const boxes=[...document.querySelectorAll('#admin-addons .addon-pick input')];
+        const selected=()=>boxes.filter(box=>box.checked);
+        const picks=form.querySelectorAll('[data-pick]');
+        const actions=form.querySelectorAll('[name="bulk_op"]');
+        function update(){
+            const n=selected().length;
+            form.querySelector('output').textContent=n+' of '+boxes.length+' selected';
+            for(const b of picks)b.disabled=b.dataset.pick==='all'?n===boxes.length:n===0;
+            for(const b of actions)b.disabled=b.value!=='delete_all'&&!n;
+        }
+        for(const b of picks)b.addEventListener('click',()=>{
+            for(const box of boxes)box.checked=b.dataset.pick==='all';
+            update();
+        });
+        for(const box of boxes)box.addEventListener('change',update);
+        form.addEventListener('submit',event=>{
+            const op=event.submitter?.value;
+            const targets=op==='delete_all'?boxes:selected();
+            form.elements.bulk_confirm.value='';
+            if(!op||!targets.length){event.preventDefault();return;}
+            if(op==='delete'||op==='delete_all'){
+                const label=op==='delete_all'?'ALL '+targets.length+' saved':targets.length+' selected';
+                if(!confirm('Permanently delete '+label+' add-on'+(targets.length===1?'':'s')+'? This cannot be undone.')){
+                    event.preventDefault();return;
+                }
+                form.elements.bulk_confirm.value='1';
+            }
+            form.elements.bulk_ids.value=JSON.stringify(targets.map(box=>Number(box.value)));
+        });
+        window.addEventListener('pageshow',update);update();
+    })();
+    </script>
+    <?php endif;?></section>
 </div></section><section id="admin-export" class="gc-admin-section">    <section class="card"><h2>Complete VOD M3U</h2><form method="post"><input type="hidden" name="csrf" value="<?=gv_csrf()?>"><input type="hidden" name="action" value="export_m3u"><button class="btn" type="submit">Download Cached VOD M3U</button></form><p>Cached entries: <?= (int)$db->query("SELECT COUNT(*) FROM vod_export_index i WHERE i.addon_id=0 OR EXISTS (SELECT 1 FROM addons a WHERE a.id=i.addon_id AND a.enabled=1)")->fetchColumn() ?>. Use Full Catalog Sync below to populate this index without visiting titles. Export does not contact providers.</p></section>
 <section class="card" id="gv-sync-panel" data-endpoint="<?=gv_link(['view'=>'admin'])?>" data-csrf="<?=gv_csrf()?>">
     <h2>Full Add-on Catalog Sync</h2>
