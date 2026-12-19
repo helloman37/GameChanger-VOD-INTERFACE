@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-const GV_VERSION = '1.0.105';
+const GV_VERSION = '1.0.112';
 const GV_ADDON_BATCH_SIZE = 8;
 const GV_STREAM_TIMEOUT = 30;
 const GV_STREAM_BUDGET = 65;
@@ -503,6 +503,10 @@ function gv_manifest_url(string $url): string {
     if(isset($p['query'])||!str_ends_with((string)($p['path']??''),'/manifest.json'))throw new GvError('Use the full configured add-on HTTPS URL ending in /manifest.json, without a query string.');
     return $url;
 }
+// Only native provider types use this classification. TMDB tv remains episodic.
+function gv_live_type(string $type): bool {
+    return in_array(strtolower($type),['tv','live','livetv','live_tv','live-tv'],true);
+}
 function gv_manifest_types(array $m): array {
     $types=is_array($m['types']??null)?$m['types']:[];
     foreach(is_array($m['resources']??null)?$m['resources']:[] as $resource){
@@ -511,7 +515,8 @@ function gv_manifest_types(array $m): array {
     $out=[];
     foreach($types as $t)if(is_string($t)){
         if($t==='movie')$out['movie']=true;
-        elseif($t==='series'||$t==='tv')$out['series']=true;
+        elseif($t==='anime'||gv_live_type($t))$out[$t]=true;
+        elseif($t==='series')$out['series']=true;
     }
     // Incomplete declarations, custom ID prefixes and omitted type lists must
     // not prevent an authorized add-on from being saved or queried.
@@ -531,13 +536,18 @@ function gv_manifest_stream_ids(array $manifest): array {
         if(!is_array($types))$types=[];
         $prefixes=is_array($entry)&&array_key_exists('idPrefixes',$entry)&&is_array($entry['idPrefixes'])?$entry['idPrefixes']:$global;
         $prefixes=array_values(array_unique(array_filter($prefixes,static fn($p)=>is_string($p)&&$p!==''&&strlen($p)<=128)));
-        foreach(['movie','series'] as $type){
-            if($types&&!in_array($type,$types,true)&&!($type==='series'&&in_array('tv',$types,true)))continue;
+        foreach(array_unique(array_merge(['movie','series'],array_filter($types,static fn($t)=>is_string($t)&&($t==="anime"||gv_live_type($t))))) as $type){
+            $out[$type]??=[];
+            if($types&&!in_array($type,$types,true))continue;
             $declared[$type]=true;
             // The protocol treats an omitted/empty idPrefixes list as
             // unrestricted, not as an implicit IMDb-only declaration.
             $out[$type]=array_values(array_unique(array_merge($out[$type],$prefixes?:['*'])));
         }
+    }
+    $supported=gv_manifest_types($manifest);
+    if((array_filter($supported,'gv_live_type')||in_array('anime',$supported,true))){
+        foreach(['movie','series'] as $vod)if(!in_array($vod,$supported,true))$declared[$vod]=true;
     }
     // Declarations are advisory when incomplete. A wildcard lets the resolver
     // try the available canonical IDs and remember which one actually works.
@@ -547,19 +557,16 @@ function gv_manifest_stream_ids(array $manifest): array {
     return $out;
 }
 function gv_deeplink_ids(array $prefixes,string $imdb,int $tmdb): array {
-    $ids=[];$tmdbId='tmdb:'.$tmdb;
+    $ids=[];
+    $variants=['tmdb'=>'tmdb:'.$tmdb,'tmdb_'=>'tmdb_'.$tmdb];
     foreach($prefixes as $prefix){
         if(!is_string($prefix)||$prefix==='')continue;
-        if($prefix==='*'){
-            if($imdb!=='')$ids['imdb']=$imdb;
-            if($tmdb>0)$ids['tmdb']=$tmdbId;
-            continue;
+        if($imdb!==''&&($prefix==='*'||str_starts_with($imdb,$prefix)))$ids['imdb']=$imdb;
+        if($tmdb>0)foreach($variants as $kind=>$value){
+            if($prefix==='*'||str_starts_with($value,$prefix))$ids[$kind]=$value;
         }
-        if($imdb!==''&&str_starts_with($imdb,$prefix))$ids['imdb']=$imdb;
-        if($tmdb>0&&str_starts_with($tmdbId,$prefix))$ids['tmdb']=$tmdbId;
     }
-    // IMDb first, followed by an explicitly supported TMDB identity.
-    return array_intersect_key(['imdb'=>$imdb,'tmdb'=>$tmdbId],$ids);
+    return array_intersect_key(['imdb'=>$imdb]+$variants,$ids);
 }
 function gv_manifest_catalog_info(array $manifest): array {
     $catalogs=[];$seen=[];
@@ -589,7 +596,20 @@ function gv_manifest_catalog_info(array $manifest): array {
         $catalogs[]=['key'=>$key,'id'=>$id,'type'=>$item['type'],'name'=>gv_text($item['name']??$id,180)?:$id,'extras'=>array_values($extras)];
         if(count($catalogs)>=1000)break;
     }
-    return ['catalogs'=>$catalogs,'streamIds'=>gv_manifest_stream_ids($manifest),'configurable'=>!empty($manifest['behaviorHints']['configurable']),'configurationRequired'=>!empty($manifest['behaviorHints']['configurationRequired']),'error'=>''];
+    $subs=[];$hasStream=false;$streamTypes=[];
+    foreach(is_array($manifest['resources']??null)?$manifest['resources']:[] as $resource){
+        $name=is_array($resource)?($resource['name']??''):$resource;
+        if($name==='stream'){
+            $hasStream=true;
+            $declared=$resource['types']??$manifest['types']??[];
+            foreach(is_array($declared)&&$declared?$declared:['*'] as $t)if(is_string($t))$streamTypes[$t]=true;
+        }
+        if($name!=='subtitles')continue;
+        $types=$resource['types']??gv_manifest_types($manifest);
+        $prefix=$resource['idPrefixes']??$manifest['idPrefixes']??[];
+        foreach((array)$types as $type)if(is_string($type))$subs[$type]=array_merge($subs[$type]??[],array_filter((array)$prefix,'is_string')?:['*']);
+    }
+    return ['streamTypes'=>array_keys($streamTypes),'subtitleIds'=>$subs,'hasStream'=>$hasStream,'catalogs'=>$catalogs,'mediaTypes'=>gv_manifest_types($manifest),'hasMeta'=>in_array('meta',array_map(static fn($r)=>is_array($r)?($r['name']??''):$r,is_array($manifest['resources']??null)?$manifest['resources']:[]),true),'streamIds'=>gv_manifest_stream_ids($manifest),'configurable'=>!empty($manifest['behaviorHints']['configurable']),'configurationRequired'=>!empty($manifest['behaviorHints']['configurationRequired']),'error'=>''];
 }
 function gv_store_catalog_info(PDO $db,int $id,array $info): void {
     $db->prepare('INSERT INTO addon_catalog_info(addon_id,body,updated_at) VALUES(?,?,?) ON CONFLICT(addon_id) DO UPDATE SET body=excluded.body,updated_at=excluded.updated_at')->execute([$id,json_encode($info,JSON_THROW_ON_ERROR|JSON_INVALID_UTF8_SUBSTITUTE),time()]);
@@ -603,7 +623,7 @@ function gv_catalog_groups(PDO $db,string $key,bool $refresh=false): array {
         if(!is_array($info))$info=['catalogs'=>[],'configurationRequired'=>false,'error'=>''];
         $groups[$id]=['addon'=>$row,'info'=>$info];
         $ttl=!empty($info['error'])?300:21600;
-        if(!$refresh||((int)$row['catalog_updated']>time()-$ttl))continue;
+        if(!$refresh||((isset($info['subtitleIds'])||!empty($info['error']))&&(int)$row['catalog_updated']>time()-$ttl))continue;
         try{$requests[$id]=gv_manifest_url(gv_open($row['manifest_enc'],$key));}
         catch(Throwable $e){$info['error']=$e instanceof GvError?$e->getMessage():'Manifest unavailable.';$groups[$id]['info']=$info;gv_store_catalog_info($db,$id,$info);}
     }
@@ -641,11 +661,33 @@ function gv_catalog_meta_ids(array $meta,string $type): array {
         if(is_string($v)&&preg_match('/^tt[0-9]{5,15}$/D',$v)){$imdb=$v;break;}
     }
     $id=is_string($meta['id']??null)?$meta['id']:'';
-    if(!$tmdb&&preg_match('/^tmdb:(?:(movie|series|tv):)?([1-9][0-9]{0,9})$/D',$id,$m)){
+    if(!$tmdb&&preg_match('/^tmdb[:_](?:(movie|series|tv):)?([1-9][0-9]{0,9})$/D',$id,$m)){
         $declared=$m[1]??'';
         if(($declared===''||($type==='tv'&&in_array($declared,['series','tv'],true))||($type==='movie'&&$declared==='movie'))&&(float)$m[2]<=2147483647)$tmdb=(int)$m[2];
     }
     return [$tmdb,$imdb];
+}
+function gv_collection_card(string $id): bool {
+    return str_starts_with($id,'top-streaming-random:')||str_starts_with($id,'ranker-annual:');
+}
+function gv_catalog_only(array $info): bool {
+    return ($info['hasStream']??null)===false&&(!empty($info['catalogs'])||!empty($info['hasMeta']));
+}
+function gv_catalog_profile(PDO $db,int $aid): array {
+    $q=$db->prepare('SELECT m.body FROM addon_catalog_info m JOIN addons a ON a.id=m.addon_id WHERE a.id=? AND a.enabled=1');
+    $q->execute([$aid]);$profile=json_decode((string)$q->fetchColumn(),true);
+    return is_array($profile)?$profile:[];
+}
+// Match only an exact external ID in the requested media type.
+function gv_catalog_identity(PDO $db,string $key,string $kind,string $id,array $meta=[]): array {
+    $type=$kind==='series'?'tv':'movie';
+    [$tmdb,$imdb]=gv_catalog_meta_ids(['id'=>$id]+$meta,$type);
+    if(!$tmdb&&$imdb!=='')try{
+        $found=gv_tmdb($db,$key,'/find/'.$imdb,['external_source'=>'imdb_id'],86400);
+        $matches=$found[$type.'_results']??[];
+        if(is_array($matches)&&count($matches)===1&&empty($matches[0]['adult']))$tmdb=gv_int($matches[0]['id']??0,1,2147483647,0);
+    }catch(Throwable $ignored){}
+    return [$type,$tmdb,$imdb];
 }
 function gv_catalog_poster(mixed $url): string {
     if(!is_string($url)||$url==='')return '';
@@ -657,46 +699,97 @@ function gv_catalog_items(PDO $db,string $key,array $addon,array $descriptor,arr
     $base=substr($manifest,0,-strlen('/manifest.json'));
     $suffix=$extra?'/'.http_build_query($extra,'','&',PHP_QUERY_RFC3986):'';
     $url=$base.'/catalog/'.rawurlencode($descriptor['type']).'/'.rawurlencode($descriptor['id']).$suffix.'.json';
-    $cacheKey=hash('sha256','stremio-catalog-v2|'.$addon['id'].'|'.$url);
+    $live=gv_live_type($descriptor['type']);
+    $rotation=str_starts_with($descriptor['id'],'top-streaming-random')?'daily-'.gmdate('Ymd').'|':'';
+    $cacheKey=hash('sha256',$rotation.($live?'live-catalog-v1|':'stremio-catalog-v3|').$addon['id'].'|'.$url);
     if($cacheOnly){
-        $st=$db->prepare('SELECT body FROM cache WHERE k=?');$st->execute([$cacheKey]);$raw=$st->fetchColumn();$st->closeCursor();
+        $st=$db->prepare('SELECT body FROM cache WHERE k=?'.($live?' AND expires>?':''));$st->execute($live?[$cacheKey,time()]:[$cacheKey]);$raw=$st->fetchColumn();$st->closeCursor();
         $cached=is_string($raw)?json_decode($raw,true):null;
         return is_array($cached)?$cached:['tiles'=>[],'count'=>0];
     }
     $st=$db->prepare('SELECT body FROM cache WHERE k=? AND expires>?');$st->execute([$cacheKey,time()]);
     $raw=$st->fetchColumn();
     if(is_string($raw)){$cached=json_decode($raw,true);if(is_array($cached)){foreach($cached['tiles']??[] as $tile)gv_index_native($db,(int)$addon['id'],$descriptor['type'],$tile['id'],[],$tile['title'],$addon['name'].' - '.$descriptor['name'],$tile['poster']);return $cached;}}
-    try{$data=gv_http_json($url,[],30,null);}catch(Throwable $e){$st=$db->prepare('SELECT body FROM cache WHERE k=?');$st->execute([$cacheKey]);$old=json_decode((string)$st->fetchColumn(),true);if(is_array($old))return $old;throw $e;} $metas=is_array($data['metas']??null)?$data['metas']:[];
+    try{$data=gv_http_json($url,[],30,null);}catch(Throwable $e){$st=$db->prepare('SELECT body FROM cache WHERE k=?');$st->execute([$cacheKey]);$old=json_decode((string)$st->fetchColumn(),true);if(!$live&&is_array($old))return $old;throw $e;} $metas=is_array($data['metas']??null)?$data['metas']:[];
     $tiles=[];$seen=[];$type=$descriptor['type']==='series'?'tv':$descriptor['type'];
     foreach(array_slice($metas,0,150) as $item){
         if(!is_array($item)||!empty($item['adult'])||!empty($item['isAdult']))continue;
         if(is_string($item['type']??null)&&$item['type']!==$descriptor['type']&&!($descriptor['type']==='series'&&$item['type']==='tv'))continue;
         $id=gv_scalar($item['id']??'',512);if($id===''||isset($seen[$id]))continue;$seen[$id]=true;
-        [$tmdb,$imdb]=in_array($type,['movie','tv'],true)?gv_catalog_meta_ids($item,$type):[0,''];
-        $tiles[]=['id'=>$id,'tmdb'=>$tmdb,'imdb'=>$imdb,'type'=>$type,'native_type'=>$descriptor['type'],'title'=>gv_text($item['name']??$item['title']??'Untitled',220),'year'=>gv_text($item['releaseInfo']??$item['year']??'',24),'poster'=>gv_catalog_poster($item['poster']??'')];
+        [$tmdb,$imdb]=!$live&&!gv_anime_id($id)&&in_array($type,['movie','tv'],true)?gv_catalog_meta_ids($item,$type):[0,''];
+        $catalogMetaKey=hash('sha256',($live?'live-item-v1|':'native-catalog-meta-v1|').$addon['id'].'|'.$manifest.'|'.$descriptor['type'].'|'.$id);
+        $db->prepare('INSERT INTO cache(k,body,expires) VALUES(?,?,?) ON CONFLICT(k) DO UPDATE SET body=excluded.body,expires=excluded.expires')->execute([$catalogMetaKey,json_encode($item,JSON_THROW_ON_ERROR|JSON_INVALID_UTF8_SUBSTITUTE),time()+($live?90:86400)]);
+        $tiles[]=['id'=>$id,'tmdb'=>$tmdb,'imdb'=>$imdb,'type'=>$type,'native_type'=>$descriptor['type'],'title'=>gv_text($item['name']??$item['title']??'Untitled',220),'year'=>gv_text($item['releaseInfo']??$item['year']??'',24),'poster'=>gv_catalog_poster($item['poster']??($live?($item['logo']??$item['background']??''):''))];
     }
     $result=['tiles'=>$tiles,'count'=>count($metas)];
-    $db->prepare('INSERT INTO cache(k,body,expires) VALUES(?,?,?) ON CONFLICT(k) DO UPDATE SET body=excluded.body,expires=excluded.expires')->execute([$cacheKey,json_encode($result,JSON_THROW_ON_ERROR|JSON_INVALID_UTF8_SUBSTITUTE),time()+600]);
+    $db->prepare('INSERT INTO cache(k,body,expires) VALUES(?,?,?) ON CONFLICT(k) DO UPDATE SET body=excluded.body,expires=excluded.expires')->execute([$cacheKey,json_encode($result,JSON_THROW_ON_ERROR|JSON_INVALID_UTF8_SUBSTITUTE),time()+($live?60:600)]);
     foreach($tiles as $tile)gv_index_native($db,(int)$addon['id'],$descriptor['type'],$tile['id'],[],$tile['title'],$addon['name'].' - '.$descriptor['name'],$tile['poster']);
     return $result;
 }
-function gv_native_meta(PDO $db,string $key,int $addonId,string $type,string $metaId,bool $cacheOnly=false): array {
+function gv_prefix_match(array $prefixes,string $id,bool $wild=true): bool {
+    foreach($prefixes as $prefix)if($prefix==='*'?$wild:($prefix!==''&&str_starts_with($id,$prefix)))return true;
+    return false;
+}
+function gv_anime_id(string $id): bool {return (bool)preg_match('/^(kitsu|aniways|kisskh)[:_-].+/iD',$id);}
+function gv_extra_anime(array $info,string $type,string $id): bool {
+    return in_array($type,['anime','series'],true)&&gv_anime_id($id)&&empty($info['catalogs'])&&!empty($info['hasStream'])
+        &&in_array($type,$info['mediaTypes']??[],true)&&gv_prefix_match($info['streamIds'][$type]??[],$id,false);
+}
+function gv_native_meta(PDO $db,string $key,int $addonId,string $type,string $metaId,bool $cacheOnly=false,bool $alternate=true): array {
     $st=$db->prepare('SELECT * FROM addons WHERE id=? AND enabled=1');$st->execute([$addonId]);$addon=$st->fetch();
     if(!$addon)throw new GvError('This add-on is no longer enabled.');
     $manifest=gv_manifest_url(gv_open($addon['manifest_enc'],$key));
     $base=substr($manifest,0,-strlen('/manifest.json'));
-    $meta=[];$cacheKey=hash('sha256','native-meta-v1|'.$addonId.'|'.$manifest.'|'.$type.'|'.$metaId);
+    $live=gv_live_type($type);$meta=[];$cacheKey=hash('sha256',($live?'live-meta-v1|':'native-meta-v1|').$addonId.'|'.$manifest.'|'.$type.'|'.$metaId);
     $q=$db->prepare('SELECT body FROM cache WHERE k=? AND expires>?');$q->execute([$cacheKey,time()]);$raw=$q->fetchColumn();$q->closeCursor();
     if(is_string($raw)){$cached=json_decode($raw,true);if(is_array($cached)&&$cached)$meta=$cached;}
-    if(!$meta&&!$cacheOnly)try{
-        $response=gv_http_json($base.'/meta/'.rawurlencode($type).'/'.rawurlencode($metaId).'.json',[],20,null);$meta=is_array($response['meta']??null)?$response['meta']:[];
-        if($meta){try{$db->prepare('INSERT INTO cache(k,body,expires) VALUES(?,?,?) ON CONFLICT(k) DO UPDATE SET body=excluded.body,expires=excluded.expires')->execute([$cacheKey,json_encode($meta,JSON_THROW_ON_ERROR|JSON_INVALID_UTF8_SUBSTITUTE),time()+300]);}catch(Throwable $ignored){}}
+    $profile=$db->prepare('SELECT body FROM addon_catalog_info WHERE addon_id=?');$profile->execute([$addonId]);$info=json_decode((string)$profile->fetchColumn(),true);$profile->closeCursor();
+    if(!$meta&&!$cacheOnly&&($info['hasMeta']??true))try{
+        $response=gv_http_json($base.'/meta/'.rawurlencode($type).'/'.(gv_anime_id($metaId)?str_replace('%3A',':',rawurlencode($metaId)):rawurlencode($metaId)).'.json',[],20,null);$meta=is_array($response['meta']??null)?$response['meta']:[];
+        if(gv_anime_id($metaId)&&isset($meta['id'])&&$meta['id']!==$metaId)$meta=[];
+        if($meta){try{$db->prepare('INSERT INTO cache(k,body,expires) VALUES(?,?,?) ON CONFLICT(k) DO UPDATE SET body=excluded.body,expires=excluded.expires')->execute([$cacheKey,json_encode($meta,JSON_THROW_ON_ERROR|JSON_INVALID_UTF8_SUBSTITUTE),time()+($live?60:300)]);}catch(Throwable $ignored){}}
     }catch(Throwable $e){}
+    $catalogMetaKey=hash('sha256',($live?'live-item-v1|':'native-catalog-meta-v1|').$addonId.'|'.$manifest.'|'.$type.'|'.$metaId);
+    $q=$db->prepare('SELECT body FROM cache WHERE k=? AND expires>?');$q->execute([$catalogMetaKey,time()]);$catalogMeta=json_decode((string)$q->fetchColumn(),true);$q->closeCursor();
+    if(is_array($catalogMeta))$meta=$meta+$catalogMeta;
+    if($alternate&&gv_anime_id($metaId)&&(!$meta||(empty($meta['videos'])&&empty($info['hasMeta'])))){
+        foreach(gv_catalog_groups($db,$key,false) as $other=>$group){
+            if($other===$addonId||empty($group['info']['hasMeta'])||!gv_extra_anime($group['info'],$type,$metaId))continue;
+            try{$meta=gv_native_meta($db,$key,$other,$type,$metaId,$cacheOnly,false)+$meta;}catch(Throwable $ignored){}
+            break;
+        }
+    }
+    // Exact canonical identity only; never infer a title from its name.
+    if(!$live&&!gv_anime_id($metaId)&&in_array($type,['movie','series'],true)&&(!$meta||($type!=='movie'&&empty($meta['videos'])))){
+        $canonicalType=$type==='movie'?'movie':'tv';
+        [$tmdb,$imdb]=gv_catalog_meta_ids(['id'=>$metaId]+$meta,$canonicalType);
+        if(!$tmdb&&$imdb!=='')try{
+            $found=gv_tmdb($db,$key,'/find/'.$imdb,['external_source'=>'imdb_id'],86400,$cacheOnly);
+            $matches=$found[$canonicalType.'_results']??[];
+            if(count($matches)===1)$tmdb=(int)($matches[0]['id']??0);
+        }catch(Throwable $ignored){}
+        if($tmdb>0)try{
+            $detail=gv_tmdb($db,$key,'/'.$canonicalType.'/'.$tmdb,[],86400,$cacheOnly);
+            if((int)($detail['id']??0)===$tmdb){
+                $meta+=['id'=>$metaId,'name'=>gv_title($detail),'description'=>$detail['overview']??'','poster'=>gv_image($detail['poster_path']??'')];
+                if($canonicalType==='tv'&&empty($meta['videos'])&&preg_match('/^(?:tt[0-9]{5,15}|tmdb[:_][1-9][0-9]{0,9})$/D',$metaId)){
+                    $videos=[];
+                    foreach(array_slice($detail['seasons']??[],0,100) as $seasonInfo){
+                        $sn=(int)($seasonInfo['season_number']??-1);$count=min(500,(int)($seasonInfo['episode_count']??0));
+                        if($sn<0)continue;
+                        for($en=1;$en<=$count;$en++)$videos[]=['id'=>$metaId.':'.$sn.':'.$en,'title'=>'S'.$sn.' E'.$en];
+                    }
+                    if($videos)$meta['videos']=$videos;
+                }
+            }
+        }catch(Throwable $ignored){}
+    }
     if(!empty($meta['adult'])||!empty($meta['isAdult']))throw new GvError('This catalog does not support adult-only titles.');
-    if($meta&&!$cacheOnly)gv_index_native($db,$addonId,$type,$metaId,$meta,gv_text($meta['name']??$meta['title']??$metaId,220),$addon['name'],gv_catalog_poster($meta['poster']??''));
+    if($alternate&&$meta&&!$cacheOnly)gv_index_native($db,$addonId,$type,$metaId,$meta,gv_text($meta['name']??$meta['title']??$metaId,220),$addon['name'],gv_catalog_poster($meta['poster']??''));
     return $meta;
 }
 function gv_native_target(int $addon,string $type,string $id,string $catalog='',array $extra=[]): array {
+    if(gv_collection_card($id))return ['view'=>'addon_catalog','addon'=>$addon,'catalog'=>$catalog,'extra'=>$extra];
     return ['view'=>'addon_title','addon'=>$addon,'native_type'=>$type,'meta'=>$id,'catalog'=>$catalog,'extra'=>$extra];
 }
 function gv_size_bytes(array $stream,array $hints): ?int {
@@ -1221,7 +1314,7 @@ function gv_content_match(array $stream,array $hints,array $expected): string {
             $kindId='';$id='';$s=null;$e=null;
             if(preg_match('/^(tt[0-9]{5,15})(?::([0-9]{1,3}):([0-9]{1,4}))?$/iD',$v,$m)){
                 $kindId='imdb';$id=strtolower($m[1]);if(isset($m[2],$m[3])){$s=(int)$m[2];$e=(int)$m[3];}
-            }elseif(preg_match('/^tmdb:(?:(movie|series|tv):)?([1-9][0-9]{0,9})(?::([0-9]{1,3}):([0-9]{1,4}))?$/iD',$v,$m)){
+            }elseif(preg_match('/^tmdb[:_](?:(movie|series|tv):)?([1-9][0-9]{0,9})(?::([0-9]{1,3}):([0-9]{1,4}))?$/iD',$v,$m)){
                 if($m[1]!==''&&(strtolower($m[1])==='movie')===$tv)return 'mismatch';
                 $kindId='tmdb';$id=(string)(int)$m[2];if(isset($m[3],$m[4])){$s=(int)$m[3];$e=(int)$m[4];}
             }elseif(stripos($field,'tmdb')!==false&&preg_match('/^[1-9][0-9]{0,9}$/D',$v)){
@@ -1380,7 +1473,7 @@ function gv_candidates_from_stream_response(array $data,string $name,string $dia
         // PHP gateway intentionally does not guess. HLS and direct URL streams
         // are routed safely below; plain DASH remains available to dash.js.
         if(!empty($proxyHeaders['present'])&&str_contains(strtolower($mime),'dash+xml')){++$headerRequired;continue;}
-        $local[]=['provider'=>$name,'label'=>$label!==''?$label:'Direct video','detail'=>$detail,'language'=>gv_stream_language($stream,$hints),'url'=>$url,'host'=>$host,'mime'=>$mime,'proxyHeaders'=>$proxyHeaders,'size'=>gv_size_bytes($stream,$hints),'providerOrder'=>$providerOrder,'streamOrder'=>$n,'matchStatus'=>$match];
+        $local[]=['inlineSubs'=>$stream['subtitles']??[],'provider'=>$name,'label'=>$label!==''?$label:'Direct video','detail'=>$detail,'language'=>gv_stream_language($stream,$hints),'url'=>$url,'host'=>$host,'mime'=>$mime,'proxyHeaders'=>$proxyHeaders,'size'=>gv_size_bytes($stream,$hints),'providerOrder'=>$providerOrder,'streamOrder'=>$n,'matchStatus'=>$match];
     }
     // Rank the provider's whole response before bounding retained candidates.
     usort($local,static fn($a,$b)=>gv_stream_order($a,$b,$quality));
@@ -1432,10 +1525,71 @@ function gv_browser_candidate(array $candidate,array $cookies,string $key,string
     unset($candidate['host'],$candidate['proxyHeaders']);
     return $candidate;
 }
+function gv_caption_link(array $addon,string $key,string $kind,array $data): string {
+    $payload=['purpose'=>'subtitle','session'=>hash('sha256',session_id()),'exp'=>time()+14400,
+        'addon'=>(int)$addon['id'],'version'=>hash('sha256',$addon['manifest_enc']),'kind'=>$kind,'data'=>$data];
+    $ticket=gv_b64url_encode(base64_decode(gv_seal(json_encode($payload,JSON_THROW_ON_ERROR|JSON_UNESCAPED_SLASHES),$key)));
+    return gv_url(['view'=>'captions','ticket'=>$ticket]);
+}
+function gv_caption_files(mixed $entries,array $addon,string $key): array {
+    $files=[];
+    if(!is_array($entries))return [];
+    foreach(array_slice($entries,0,80) as $entry){
+        if(!is_array($entry)||!is_string($url=$entry['url']??null)||strlen($url)>4800)continue;
+        try{gv_url_parts($url);}catch(Throwable $e){continue;}
+        $id=hash('sha256',$url);if(isset($files[$id]))continue;
+        $label=gv_scalar($entry['lang']??$entry['language']??$entry['label']??'',50)?:'Subtitle';
+        $files[$id]=['id'=>$id,'label'=>$label,'url'=>gv_caption_link($addon,$key,'file',[$url])];
+        if(count($files)>=40)break;
+    }
+    return array_values($files);
+}
+function gv_caption_sources(array &$local,array $addon,array $info,string $type,string $encoded,string $key): void {
+    if(!$local)return;
+    $list='';
+    try{
+        if(gv_prefix_match($info['subtitleIds'][$type]??[],rawurldecode($encoded)))
+            $list=gv_caption_link($addon,$key,'list',[$type,$encoded]);
+    }catch(Throwable $ignored){}
+    foreach($local as $n=>&$source){
+        $source['identity']=$addon['id'].'|'.$type.'|'.$encoded;
+        try{if($n<80&&($list||!empty($source['inlineSubs'])))$source['captions']=['list'=>$list,'files'=>gv_caption_files($source['inlineSubs']??[],$addon,$key)];}catch(Throwable $ignored){}
+        unset($source['inlineSubs']);
+    }
+}
+function gv_caption_request(PDO $db,string $key,string $ticket): array {
+    $raw=gv_b64url_decode($ticket);
+    if(!$raw)throw new GvError('Invalid ticket.');
+    $p=json_decode(gv_open(base64_encode($raw),$key),true);
+    if(($p['purpose']??'')!=='subtitle'||$p['exp']<time()||$p['session']!==hash('sha256',session_id()))throw new GvError('Expired ticket.');
+    $st=$db->prepare('SELECT id,manifest_enc FROM addons WHERE id=? AND enabled=1');$st->execute([$p['addon']]);$addon=$st->fetch();$st->closeCursor();
+    if(!$addon||$p['version']!==hash('sha256',$addon['manifest_enc']))throw new GvError('Unavailable provider.');
+    if($p['kind']==='list'){
+        [$type,$encoded]=$p['data'];
+        $cacheKey=hash('sha256','subs-v1|'.$p['session'].'|'.$addon['id'].'|'.$p['version'].'|'.$type.'|'.$encoded);
+        $st=$db->prepare('SELECT body FROM cache WHERE k=? AND expires>?');$st->execute([$cacheKey,time()]);$body=$st->fetchColumn();$st->closeCursor();
+        if(!$body){
+            $base=substr(gv_manifest_url(gv_open($addon['manifest_enc'],$key)),0,-strlen('/manifest.json'));
+            $response=gv_http_json($base.'/subtitles/'.rawurlencode($type).'/'.$encoded.'.json',[],8,null);
+            $body=json_encode(gv_caption_files($response['subtitles']??[],$addon,$key),JSON_THROW_ON_ERROR);
+            try{$db->prepare('INSERT OR REPLACE INTO cache(k,body,expires) VALUES(?,?,?)')->execute([$cacheKey,$body,time()+120]);}catch(Throwable $ignored){}
+        }
+        return ['application/json',$body];
+    }
+    if($p['kind']!=='file')throw new GvError('Invalid ticket.');
+    [$ch,$state]=gv_http_open($p['data'][0],[],10,8192);
+    try{
+        curl_setopt($ch,CURLOPT_HTTPHEADER,['Accept: text/vtt, application/x-subrip, text/plain, */*']);
+        if(!curl_exec($ch)||curl_getinfo($ch,CURLINFO_RESPONSE_CODE)!==200||$state->tooLarge)throw new GvError('Unavailable file.');
+    }finally{curl_close($ch);}
+    $body=$state->body;
+    if(!preg_match('//u',$body)||!preg_match('/^(?:\xEF\xBB\xBF)?(?:\d+:)?\d{2}:\d{2}[.,]\d{3}\s+-->/m',$body))throw new GvError('Invalid captions.');
+    return ['text/plain',$body];
+}
 function gv_watch_wire_sources(array $sources): array {
     $out=[];
     foreach($sources as $s){
-        $out[]=['url'=>$s['url'],'playbackUrl'=>$s['playbackUrl']??$s['url'],'externalUrl'=>$s['externalUrl']??'','downloadUrl'=>$s['downloadUrl']??'','externalError'=>$s['externalError']??'','directAllowed'=>!empty($s['directAllowed']),'mime'=>$s['mime']??'','language'=>$s['language']??'Unknown','hdr'=>(bool)preg_match('/\bHDR(?:10)?\b/i',($s['label']??'').' '.($s['detail']??'')),'early'=>!empty($s['early']),'providerId'=>(int)($s['providerId']??0),'matchStatus'=>$s['matchStatus']??'native','providerName'=>gv_text(preg_replace('~https?://\S+~i','[URL hidden]',(string)($s['provider']??''))??'',80),'sourceFingerprint'=>substr(hash('sha256',(string)$s['url']),0,12)];
+        $out[]=['captions'=>$s['captions']??null,'url'=>$s['url'],'playbackUrl'=>$s['playbackUrl']??$s['url'],'externalUrl'=>$s['externalUrl']??'','downloadUrl'=>$s['downloadUrl']??'','externalError'=>$s['externalError']??'','directAllowed'=>!empty($s['directAllowed']),'mime'=>$s['mime']??'','language'=>$s['language']??'Unknown','hdr'=>(bool)preg_match('/\bHDR(?:10)?\b/i',($s['label']??'').' '.($s['detail']??'')),'early'=>!empty($s['early']),'providerId'=>(int)($s['providerId']??0),'matchStatus'=>$s['matchStatus']??'native','providerName'=>gv_text(preg_replace('~https?://\S+~i','[URL hidden]',(string)($s['provider']??''))??'',80),'sourceFingerprint'=>substr(hash('sha256',($s['identity']??'').'|'.$s['url']),0,12)];
     }
     return $out;
 }
@@ -1455,23 +1609,44 @@ function gv_watch_metadata(array $details,array $meta,array $selectedEpisode,boo
     $back=$nativeRoute?(count($nativeVideos)>1?$nativeTarget:$nativeBack):['view'=>'title','type'=>$type,'id'=>$id,'season'=>$season,'episode'=>$episode];
     return ['event'=>'meta','title'=>gv_title($details),'mediaTitle'=>$mediaTitle,'poster'=>$poster,'backdrop'=>$nativeRoute?'':gv_image($details['backdrop_path']??null,'w1280'),'facts'=>$facts,'episode'=>$nativeRoute?$episodeTitle:($type==='tv'?'S'.$season.' E'.$episode:''),'episodeLine'=>!$nativeRoute&&$type==='tv'?'Season '.$season.' · Episode '.$episode.' '.gv_text($selectedEpisode['name']??''):'',
         'key'=>$nativeRoute?'native:'.$catalogAddonId.':'.hash('sha256',json_encode([$nativeType,$nativeMetaId,$playId],JSON_INVALID_UTF8_SUBSTITUTE)):$type.':'.$id.($type==='tv'?':'.$season.':'.$episode:''),
-        'watch'=>gv_url($watch),'back'=>gv_url($back),'backLabel'=>$nativeRoute?(count($nativeVideos)>1?'Back to episodes':'Back to category'):'Back to title','image'=>$image,'genres'=>implode(',',array_map('intval',array_column((array)($details['genres']??[]),'id'))),
+        'watch'=>gv_url($watch),'back'=>gv_url($back),'backLabel'=>$nativeRoute?(count($nativeVideos)>1?(gv_live_type($nativeType)?'Back to streams':'Back to episodes'):'Back to category'):'Back to title','image'=>$image,'genres'=>implode(',',array_map('intval',array_column((array)($details['genres']??[]),'id'))),
         'runtimeSeconds'=>!$nativeRoute&&$type==='movie'?(int)round((gv_content_runtime($details['runtime']??null)??0)*60):0,
         'releaseYear'=>!$nativeRoute&&$type==='movie'?gv_content_year($details['release_date']??null):0];
 }
 function gv_streams(PDO $db,string $key,string $type,string $imdb,int $tmdb,int $season,int $episode,bool $diagnose=false,int $nativeAddon=0,string $nativeType='',string $nativeId='',string $mediaTitle='',bool $bot=false,bool $fast=false,?callable $progress=null,int $preferredAddonId=0,array $expected=[]): array {
+    // Native playback and saved playlist links share this catalog-only fallback.
+    if($nativeAddon&&gv_collection_card($nativeId))return [[],[]];
+    if($nativeAddon&&gv_catalog_only(gv_catalog_profile($db,$nativeAddon))){
+        if(!in_array($nativeType,['movie','series'],true))return [[],[]];
+        $baseId=$nativeId;
+        if($nativeType==='series'){
+            if(!preg_match('/^(.+):([0-9]{1,3}):([1-9][0-9]{0,3})$/D',$nativeId,$parts))return [[],[]];
+            [,$baseId,$season,$episode]=$parts;$season=(int)$season;$episode=(int)$episode;
+        }
+        [$type,$tmdb,$imdb]=gv_catalog_identity($db,$key,$nativeType,$baseId);
+        if(!$tmdb&&$imdb==='')return [[],[]];
+        if($tmdb&&!$imdb)try{$imdb=gv_imdb($db,$key,$type,$tmdb,[]);}catch(Throwable $ignored){}
+        $nativeAddon=0;
+    }
     $out=[];$warnings=[];$seen=[];$candidates=[];$prepared=[];$requests=[];$providers=[];$addonType=$nativeAddon?$nativeType:($type==='tv'?'series':'movie');
     $quality=gv_get($db,'quality','auto');
     $rows=$db->query('SELECT a.*,m.body AS catalog_body,m.updated_at AS catalog_updated FROM addons a LEFT JOIN addon_catalog_info m ON m.addon_id=a.id WHERE a.enabled=1 ORDER BY a.sort_order,a.id')->fetchAll();
     $manifests=[];$metadata=[];$pending=[];$configHints=[];$sessions=[];$manifestCookies=[];$manifestMode=[];$streamSessions=[];$infos=[];
+    if($nativeAddon&&!in_array($nativeAddon,array_map('intval',array_column($rows,'id')),true))return [[],[]];
     foreach($rows as $index=>$addon){
-        if($nativeAddon&&(int)$addon['id']!==$nativeAddon)continue;
+        if($nativeAddon&&(int)$addon['id']!==$nativeAddon&&!gv_extra_anime(json_decode($addon['catalog_body']??'[]',true)?:[],$addonType,$nativeId))continue;
         try{
             $manifest=gv_manifest_url(gv_open($addon['manifest_enc'],$key));
             $manifests[$index]=$manifest;
             $info=is_string($addon['catalog_body']??null)?json_decode($addon['catalog_body'],true):null;
             if(!is_array($info))$info=[];
+            if(!isset($info['mediaTypes'])&&array_filter(array_column($info['catalogs']??[],'type'),'gv_live_type')){
+                unset($info['streamIds']['series'],$info['streamIds']['movie']);
+            }
+            if(gv_catalog_only($info)&&(int)($addon['catalog_updated']??0)>time()-21600)continue;
             $infos[$index]=$info;
+            $declaredTypes=$info['mediaTypes']??json_decode($addon['types'],true);
+            if(!$nativeAddon&&is_array($declaredTypes)&&(array_filter($declaredTypes,'gv_live_type')||in_array('anime',$declaredTypes,true))&&!in_array($addonType,$declaredTypes,true)&&(int)($addon['catalog_updated']??0)>time()-21600)continue;
             $prefixes=$info['streamIds'][$addonType]??null;
             $profileReady=is_array($prefixes)&&$prefixes;
             $profileFresh=(int)($info['playbackManifestCheckedAt']??0)>time()-21600;
@@ -1485,7 +1660,7 @@ function gv_streams(PDO $db,string $key,string $type,string $imdb,int $tmdb,int 
                 throw new GvError('Unable to initialize the add-on HTTP session.');
             }
             $sessions[$index]=$share;
-            if($profileFresh&&!$sessionRequired&&($nativeAddon?$fast:$profileReady)){
+            if(isset($info['subtitleIds'])&&$profileFresh&&!$sessionRequired&&($nativeAddon?$fast:$profileReady)){
                 $metadata[$index]=$nativeAddon?['*']:$prefixes;
                 $configHints[$index]=!empty($info['configurable'])||!empty($info['configurationRequired']);
                 $manifestCookies[$index]=0;$manifestMode[$index]='cached capability profile';
@@ -1521,6 +1696,12 @@ function gv_streams(PDO $db,string $key,string $type,string $imdb,int $tmdb,int 
         try{gv_store_catalog_info($db,(int)$rows[$index]['id'],$info);}catch(Throwable $e){/* Playback does not depend on saving the cache. */}
     };
     $identities=static function($index,$prefixes)use($nativeAddon,$nativeId,$imdb,$tmdb,$rows,&$warnings,&$infos,$addonType): array {
+        if(gv_catalog_only($infos[$index]??[]))return [];
+        $streamTypes=$infos[$index]['streamTypes']??[];
+        if(!$nativeAddon&&$streamTypes&&!in_array('*',$streamTypes,true)&&!in_array($addonType,$streamTypes,true))return [];
+        $types=$infos[$index]['mediaTypes']??[];
+        if(!$nativeAddon&&(array_filter($types,'gv_live_type')||in_array('anime',$types,true))&&!in_array($addonType,$types,true))return [];
+        if($nativeAddon&&(int)$rows[$index]['id']!==$nativeAddon&&!gv_extra_anime($infos[$index],$addonType,$nativeId))return [];
         $ids=$nativeAddon?['native'=>$nativeId]:gv_deeplink_ids($prefixes,$imdb,$tmdb);
         $name=$rows[$index]['name'];
         if(!$ids){$warnings[]=$name.': No matching IMDb or TMDB identifier for the declared stream prefixes.';return [];}
@@ -1542,12 +1723,13 @@ function gv_streams(PDO $db,string $key,string $type,string $imdb,int $tmdb,int 
     if($bot){
         // A completed manifest can enqueue its stream immediately, even while
         // other manifests are loading. Each provider retains its own cookie jar.
-        $jobs=new SplQueue();$remaining=[];$kinds=[];
-        $queueStream=static function(int $index)use($jobs,&$remaining,&$kinds,$manifests,$nativeAddon,$addonType,$season,$episode): void {
+        $jobs=new SplQueue();$remaining=[];$kinds=[];$videoIds=[];
+        $queueStream=static function(int $index)use($jobs,&$remaining,&$kinds,&$videoIds,$manifests,$nativeAddon,$addonType,$season,$episode): void {
             if(empty($remaining[$index]))return;
             $kind=array_key_first($remaining[$index]);$id=$remaining[$index][$kind];
             unset($remaining[$index][$kind]);$kinds[$index]=$kind;
             $id=$nativeAddon?str_replace('%3A',':',rawurlencode($id)):$id.($addonType==='series'?':'.$season.':'.$episode:'');
+            $videoIds[$index]=$id;
             $base=substr($manifests[$index],0,-strlen('/manifest.json'));
             $jobs->unshift([$index,$base.'/stream/'.$addonType.'/'.$id.'.json',GV_STREAM_TIMEOUT]);
         };
@@ -1568,6 +1750,7 @@ function gv_streams(PDO $db,string $key,string $type,string $imdb,int $tmdb,int 
             if($error!==null)$warnings[]=$name.': '.$error;
             else{
                 [$local,$summary]=gv_candidates_from_stream_response($data,$name,$name,$index,$quality,$expected);
+                gv_caption_sources($local,$rows[$index],$infos[$index],$addonType,$videoIds[$index],$key);
                 $warnings[]=$summary;
             }
             $cookies=gv_media_shared_cookies($sessions[$index]);
@@ -1626,7 +1809,8 @@ function gv_streams(PDO $db,string $key,string $type,string $imdb,int $tmdb,int 
                 if($diagnose&&str_starts_with($error,'Provider returned HTTP 400.')&&!empty($configHints[$index]))$error.=' Check the provider-issued configured manifest URL.';
                 $warnings[]=$diagnostic.': '.$error;
             }else{
-                [$local,$summary]=gv_candidates_from_stream_response($data,$name,$diagnostic,$index,$quality,$expected);$warnings[]=$summary;
+                [$local,$summary]=gv_candidates_from_stream_response($data,$name,$diagnostic,$index,$quality,$expected);
+                gv_caption_sources($local,$rows[$index],$infos[$index],$addonType,$videoIds[$index],$key);$warnings[]=$summary;
                 foreach(array_slice($local,0,80) as $candidate)$candidates[]=$candidate;
                 if($local)$preferences[$index]=$kind;
             }
@@ -1697,6 +1881,7 @@ function gv_streams(PDO $db,string $key,string $type,string $imdb,int $tmdb,int 
                 $local=[];
             }else{
                 [$local,$summary]=gv_candidates_from_stream_response($data,$name,$diagnostic,$providerOrder,$quality,$expected);
+                gv_caption_sources($local,$rows[$providerOrder],$infos[$providerOrder],$addonType,$videoId,$key);
                 $warnings[]=$summary;
                 foreach(array_slice($local,0,80) as $candidate)$candidates[]=$candidate;
                 if($local)$preferences[$providerOrder]=$kind;
@@ -1720,6 +1905,7 @@ function gv_streams(PDO $db,string $key,string $type,string $imdb,int $tmdb,int 
                 $warnings[]=$diagnostic.': '.$error;continue;
             }
             [$local,$summary]=gv_candidates_from_stream_response($data,$name,$diagnostic,$providerOrder,$quality,$expected);
+            gv_caption_sources($local,$rows[$providerOrder],$infos[$providerOrder],$addonType,$videoId,$key);
             $warnings[]=$summary;
             foreach(array_slice($local,0,80) as $candidate)$candidates[]=$candidate;
             if($local)$preferences[$providerOrder]=$kind;
@@ -1778,7 +1964,7 @@ function gv_index_tmdb(PDO $db,string $path,array $data): void {
     }
 }
 function gv_index_native(PDO $db,int $aid,string $type,string $id,array $meta,string $title,string $group,string $poster): void {
-    if(!empty($meta['adult'])||!empty($meta['isAdult']))return;
+    if(gv_collection_card($id)||gv_live_type($type)||!empty($meta['adult'])||!empty($meta['isAdult']))return;
     $videos=$meta['videos']??[];
     if(!$videos&&$type!=='series'&&$type!=='tv')gv_index_item($db,['addon'=>$aid,'type'=>$type,'id'=>$id],$title,$group,$poster);
     foreach($videos as $v)if(is_array($v)&&!empty($v['id'])&&empty($v['adult'])&&empty($v['isAdult']))gv_index_item($db,['addon'=>$aid,'type'=>$type,'id'=>$v['id']],$title.' - '.($v['title']??$v['name']??$v['id']),$group,$poster);
@@ -1839,7 +2025,7 @@ function gv_sync_index_item(PDO $db,array $target,string $title,string $group,st
     $db->prepare('INSERT INTO vod_export_index VALUES(?,?,?,?,?,?,?) ON CONFLICT(identity) DO UPDATE SET title=excluded.title,category=excluded.category,poster=excluded.poster,updated=excluded.updated')->execute([hash('sha256',$json),$json,$title,$group,$poster,(int)$target['addon'],time()]);
 }
 function gv_sync_index_videos(PDO $db,int $aid,string $type,string $id,array $meta,string $title,string $group,string $poster): int {
-    if(!empty($meta['adult'])||!empty($meta['isAdult']))return 0;
+    if(gv_collection_card($id)||gv_live_type($type)||!empty($meta['adult'])||!empty($meta['isAdult']))return 0;
     $videos=is_array($meta['videos']??null)?$meta['videos']:[];
     if(!$videos&&$type!=='series'&&$type!=='tv'){
         gv_sync_index_item($db,['addon'=>$aid,'type'=>$type,'id'=>$id],$title,$group,$poster);return 1;
@@ -1871,6 +2057,7 @@ function gv_sync_job(PDO $db,string $key,array $job): array {
             gv_store_catalog_info($db,$aid,$info);
             $n=0;$limited=false;$skipped=0;
             foreach($info['catalogs'] as $d){
+                if(gv_live_type($d['type']))continue;
                 [$variants,$partial]=gv_sync_variants($d);$limited=$limited||$partial;if(!$variants)$skipped++;
                 $canSkip=in_array('skip',array_column($d['extras'],'name'),true);
                 $skipRequired=false;foreach($d['extras'] as $x)if($x['name']==='skip'&&!empty($x['required']))$skipRequired=true;
@@ -1899,7 +2086,7 @@ function gv_sync_job(PDO $db,string $key,array $job): array {
         foreach($metas as $m){
             if(!is_array($m)||!empty($m['adult'])||!empty($m['isAdult']))continue;
             if(is_string($m['type']??null)&&$m['type']!==$p['type']&&!($p['type']==='series'&&$m['type']==='tv'))continue;
-            $id=gv_scalar($m['id']??'',512);if($id==='')continue;
+            $id=gv_scalar($m['id']??'',512);if($id===''||gv_collection_card($id))continue;
             $tiles[$id]=['title'=>gv_text($m['name']??$m['title']??$id,220),'poster'=>gv_catalog_poster($m['poster']??''),'videos'=>is_array($m['videos']??null)?$m['videos']:[]];
         }
         $group=$a['name'].' - '.$p['name'];
@@ -1907,7 +2094,7 @@ function gv_sync_job(PDO $db,string $key,array $job): array {
         try{
             foreach($tiles as $id=>$tile){
                 $id=(string)$id;
-                if(in_array($p['type'],['series','tv'],true)){
+                if($p['type']==='series'){
                     // Job identity contains only the title ID/type, deduplicating
                     // a series found in multiple catalogs and filter variants.
                     if($tile['videos'])gv_sync_index_videos($db,$aid,$p['type'],$id,['videos'=>$tile['videos']],$tile['title'],$group,$tile['poster']);
@@ -2001,6 +2188,7 @@ function gv_export_m3u(PDO $db,string $key): never {
         foreach($rows as $row){
             $last=$row['identity'];
             $target=json_decode($row['target'],true,512,JSON_THROW_ON_ERROR);$target['title']=$row['title'];
+            if(!empty($target['addon'])&&gv_collection_card((string)($target['id']??'')))continue;
             $ticket=gv_b64url_encode(gv_seal(json_encode($target,JSON_THROW_ON_ERROR|JSON_INVALID_UTF8_SUBSTITUTE),$key));
             $url=gv_media_url($ticket,true,$row['title'],'vod');
             echo '#EXTINF:-1 tvg-name="'.$clean($row['title']).'" tvg-logo="'.$clean($row['poster']).'" group-title="'.$clean($row['category']).'",'.$clean($row['title'])."\n#EXTVLCOPT:meta-title=".$clean($row['title'])."\n".$url."\n";
@@ -2018,6 +2206,184 @@ function gv_export_resolve(PDO $db,string $key): never {
         foreach($streams as $s)if(!empty($s['externalUrl'])){parse_str(parse_url($s['externalUrl'],PHP_URL_QUERY),$q);$_GET['ticket']=$q['ticket'];gv_media_serve($key);}
         gv_media_fail(404,'No compatible stream currently available.');
     }catch(Throwable $e){gv_media_fail(502,'Playlist media resolution failed.');}
+}
+
+
+/* Space Grotesk lettering outlines
+Copyright 2020 The Space Grotesk Project Authors (https://github.com/floriankarsten/space-grotesk)
+
+This Font Software is licensed under the SIL Open Font License, Version 1.1.
+This license is copied below, and is also available with a FAQ at:
+http://scripts.sil.org/OFL
+
+
+-----------------------------------------------------------
+SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007
+-----------------------------------------------------------
+
+PREAMBLE
+The goals of the Open Font License (OFL) are to stimulate worldwide
+development of collaborative font projects, to support the font creation
+efforts of academic and linguistic communities, and to provide a free and
+open framework in which fonts may be shared and improved in partnership
+with others.
+
+The OFL allows the licensed fonts to be used, studied, modified and
+redistributed freely as long as they are not sold by themselves. The
+fonts, including any derivative works, can be bundled, embedded, 
+redistributed and/or sold with any software provided that any reserved
+names are not used by derivative works. The fonts and derivatives,
+however, cannot be released under any other type of license. The
+requirement for fonts to remain under this license does not apply
+to any document created using the fonts or their derivatives.
+
+DEFINITIONS
+"Font Software" refers to the set of files released by the Copyright
+Holder(s) under this license and clearly marked as such. This may
+include source files, build scripts and documentation.
+
+"Reserved Font Name" refers to any names specified as such after the
+copyright statement(s).
+
+"Original Version" refers to the collection of Font Software components as
+distributed by the Copyright Holder(s).
+
+"Modified Version" refers to any derivative made by adding to, deleting,
+or substituting -- in part or in whole -- any of the components of the
+Original Version, by changing formats or by porting the Font Software to a
+new environment.
+
+"Author" refers to any designer, engineer, programmer, technical
+writer or other person who contributed to the Font Software.
+
+PERMISSION & CONDITIONS
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of the Font Software, to use, study, copy, merge, embed, modify,
+redistribute, and sell modified and unmodified copies of the Font
+Software, subject to the following conditions:
+
+1) Neither the Font Software nor any of its individual components,
+in Original or Modified Versions, may be sold by itself.
+
+2) Original or Modified Versions of the Font Software may be bundled,
+redistributed and/or sold with any software, provided that each copy
+contains the above copyright notice and this license. These can be
+included either as stand-alone text files, human-readable headers or
+in the appropriate machine-readable metadata fields within text or
+binary files as long as those fields can be easily viewed by the user.
+
+3) No Modified Version of the Font Software may use the Reserved Font
+Name(s) unless explicit written permission is granted by the corresponding
+Copyright Holder. This restriction only applies to the primary font name as
+presented to the users.
+
+4) The name(s) of the Copyright Holder(s) or the Author(s) of the Font
+Software shall not be used to promote, endorse or advertise any
+Modified Version, except to acknowledge the contribution(s) of the
+Copyright Holder(s) and the Author(s) or with their explicit written
+permission.
+
+5) The Font Software, modified or unmodified, in part or in whole,
+must be distributed entirely under this license, and must not be
+distributed under any other license. The requirement for fonts to
+remain under this license does not apply to any document created
+using the Font Software.
+
+TERMINATION
+This license becomes null and void if any of the above conditions are
+not met.
+
+DISCLAIMER
+THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT
+OF COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
+DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
+OTHER DEALINGS IN THE FONT SOFTWARE.
+
+*/
+function gv_brand_line(string $line,bool $small,string $prefix): float {
+    static $outlines=null;
+    if($outlines===null)$outlines=json_decode(<<<'GLYPHS'
+[{" ":[254,0,0,""],"!":[298,54,244,"M85 230V700H213V230ZM150 -14Q109 -14 81.5 12.5Q54 39 54 81Q54 123 81.5 149.5Q109 176 150 176Q190 176 217.0 149.5Q244 123 244 81Q244 39 217.0 12.5Q190 -14 150 -14Z"],"\"":[514,54,460,"M79 393V461H118Q164 461 164 507V539H147Q107 539 80.5 563.0Q54 587 54 624Q54 664 80.5 689.0Q107 714 147 714Q188 714 214.0 688.5Q240 663 240 620V505Q240 393 128 393ZM299 393V461H338Q384 461 384 507V539H367Q327 539 300.5 563.0Q274 587 274 624Q274 664 300.5 689.0Q327 714 367 714Q408 714 434.0 688.5Q460 663 460 620V505Q460 393 348 393Z"],"#":[636,40,596,"M148 0V186H40V294H148V406H40V514H148V700H262V514H374V700H488V514H596V406H488V294H596V186H488V0H374V186H262V0ZM262 294H374V406H262Z"],"$":[606,34,574,"M309 -14Q228 -14 166.0 15.0Q104 44 69.0 98.0Q34 152 34 228V256H164V228Q164 165 203.0 133.5Q242 102 309 102Q377 102 410.5 129.0Q444 156 444 198Q444 227 428.0 245.0Q412 263 381.0 274.5Q350 286 305 296L282 301Q210 317 158.5 341.5Q107 366 79.5 406.0Q52 446 52 510Q52 574 82.5 619.5Q113 665 168.5 689.5Q224 714 299 714Q374 714 432.5 688.5Q491 663 524.5 612.5Q558 562 558 486V456H428V486Q428 526 412.5 550.5Q397 575 368.0 586.5Q339 598 299 598Q239 598 210.5 575.5Q182 553 182 514Q182 488 195.5 470.0Q209 452 236.0 440.0Q263 428 305 419L328 414Q403 398 458.0 373.0Q513 348 543.5 307.0Q574 266 574 202Q574 138 541.5 89.5Q509 41 449.5 13.5Q390 -14 309 -14ZM248 -116V816H368V-116Z"],"%":[758,26,732,"M148 -13 72 48 610 713 686 652ZM570 -10Q494 -10 451.0 30.5Q408 71 408 141V148Q408 219 451.0 259.5Q494 300 570 300Q644 300 688.0 259.5Q732 219 732 148V141Q732 71 689.0 30.5Q646 -10 570 -10ZM570 72Q599 72 615.5 90.0Q632 108 632 137V153Q632 182 615.5 200.0Q599 218 570 218Q541 218 524.5 200.0Q508 182 508 153V137Q508 108 524.5 90.0Q541 72 570 72ZM188 400Q112 400 69.0 440.5Q26 481 26 551V558Q26 629 69.0 669.5Q112 710 188 710Q262 710 306.0 669.5Q350 629 350 558V551Q350 481 307.0 440.5Q264 400 188 400ZM188 482Q217 482 233.5 500.0Q250 518 250 547V563Q250 592 233.5 610.0Q217 628 188 628Q159 628 142.5 610.0Q126 592 126 563V547Q126 518 142.5 500.0Q159 482 188 482Z"],"&":[591,28,577,"M235 0Q173 0 126.5 22.5Q80 45 54.0 87.5Q28 130 28 189Q28 232 43.5 264.0Q59 296 86.0 317.0Q113 338 146 348V362Q96 377 64.0 414.0Q32 451 32 512Q32 573 59.0 615.0Q86 657 132.5 678.5Q179 700 239 700H348V596H262Q217 596 187.5 572.0Q158 548 158 501Q158 468 172.5 447.0Q187 426 210.5 416.0Q234 406 262 406H359V496H485V406H577V302H485V0ZM258 104H359V302H258Q214 302 184.0 277.0Q154 252 154 203Q154 153 185.5 128.5Q217 104 258 104Z"],"'":[294,54,240,"M79 393V461H118Q164 461 164 507V539H147Q107 539 80.5 563.0Q54 587 54 624Q54 664 80.5 689.0Q107 714 147 714Q188 714 214.0 688.5Q240 663 240 620V505Q240 393 128 393Z"],"(":[398,50,390,"M390 -246Q279 -246 203.0 -207.0Q127 -168 88.5 -88.0Q50 -8 50 116V394Q50 518 88.5 598.0Q127 678 203.0 717.0Q279 756 390 756V648Q281 648 226.5 585.5Q172 523 172 390V120Q172 -13 226.5 -75.5Q281 -138 390 -138Z"],")":[390,0,340,"M0 -246V-138Q110 -138 164.0 -75.5Q218 -13 218 120V390Q218 523 164.0 585.5Q110 648 0 648V756Q112 756 187.5 717.0Q263 678 301.5 598.0Q340 518 340 394V116Q340 -8 301.5 -88.0Q263 -168 187.5 -207.0Q112 -246 0 -246Z"],"*":[540,44,496,"M44 437V511H122L194 498L199 511L139 552L84 608L136 660L192 605L233 545L246 550L233 622V700H307V622L294 550L307 545L348 605L404 660L456 608L401 552L341 511L346 498L418 511H496V437H418L346 450L341 437L401 396L456 340L404 288L348 343L307 403L294 398L307 326V248H233V326L246 398L233 403L192 343L136 288L84 340L139 396L199 437L194 450L122 437Z"],"+":[620,101,519,"M251 141V293H101V407H251V559H369V407H519V293H369V141Z"],",":[294,54,240,"M79 -147V-79H118Q164 -79 164 -33V-1H147Q107 -1 80.5 23.0Q54 47 54 84Q54 124 80.5 149.0Q107 174 147 174Q188 174 214.0 148.5Q240 123 240 80V-35Q240 -147 128 -147Z"],"-":[432,68,364,"M68 198V312H364V198Z"],".":[298,54,244,"M150 -14Q109 -14 81.5 12.5Q54 39 54 81Q54 123 81.5 149.5Q109 176 150 176Q190 176 217.0 149.5Q244 123 244 81Q244 39 217.0 12.5Q190 -14 150 -14Z"],"/":[388,-16,404,"M-16 -200 278 700H404L110 -200Z"],"0":[648,50,598,"M324 -14Q200 -14 125.0 54.5Q50 123 50 262V438Q50 573 125.0 643.5Q200 714 324 714Q449 714 523.5 643.5Q598 573 598 438V262Q598 123 523.5 54.5Q449 -14 324 -14ZM324 100Q399 100 434.5 141.0Q470 182 470 258V444Q470 521 430.5 560.5Q391 600 324 600Q255 600 216.5 559.0Q178 518 178 444V258Q178 179 214.5 139.5Q251 100 324 100Z"],"1":[452,12,386,"M258 0V606H240L146 384H12L155 700H386V0Z"],"2":[594,42,556,"M42 0V84Q42 157 66.0 205.5Q90 254 135.5 285.5Q181 317 247 337L314 358Q351 370 376.0 387.5Q401 405 414.5 430.0Q428 455 428 487V491Q428 541 394.0 570.5Q360 600 301 600Q243 600 207.5 568.5Q172 537 172 478V460H44V476Q44 552 78.0 605.0Q112 658 170.5 686.0Q229 714 301 714Q373 714 431.0 686.5Q489 659 522.5 609.5Q556 560 556 493V483Q556 416 528.5 369.5Q501 323 454.0 293.5Q407 264 347 245L283 225Q240 212 216.0 196.5Q192 181 182.5 162.5Q173 144 173 118V114H550V0Z"],"3":[608,34,568,"M304 -14Q225 -14 164.0 14.0Q103 42 68.5 94.5Q34 147 34 219V237H162V223Q162 167 201.0 133.5Q240 100 304 100Q369 100 404.5 131.0Q440 162 440 209V219Q440 251 424.0 271.0Q408 291 381.0 300.5Q354 310 320 310H180V450L406 570V586H52V700H548V530L337 418V402H374Q421 402 465.5 383.0Q510 364 539.0 324.5Q568 285 568 222V210Q568 142 535.0 91.5Q502 41 442.5 13.5Q383 -14 304 -14Z"],"4":[636,26,614,"M370 0V142H26V290L268 700H498V256H614V142H498V0ZM148 256H370V618H352L148 272Z"],"5":[600,38,566,"M303 -14Q221 -14 161.5 15.0Q102 44 70.0 97.0Q38 150 38 220V230H168V221Q168 171 201.5 135.5Q235 100 301 100Q367 100 402.5 135.5Q438 171 438 228V238Q438 294 402.5 327.0Q367 360 314 360Q285 360 266.0 352.0Q247 344 235.0 332.0Q223 320 215 308H60V700H538V584H188V413H206Q216 426 233.0 438.0Q250 450 277.0 458.0Q304 466 341 466Q403 466 454.0 440.0Q505 414 535.5 363.5Q566 313 566 239V227Q566 153 534.5 99.0Q503 45 444.0 15.5Q385 -14 303 -14Z"],"6":[618,50,578,"M312 -14Q232 -14 173.0 16.0Q114 46 82.0 99.0Q50 152 50 221V460Q50 545 84.5 601.5Q119 658 179.5 686.0Q240 714 318 714Q396 714 453.5 688.0Q511 662 542.5 613.0Q574 564 574 496H444Q444 538 415.0 569.0Q386 600 318 600Q251 600 214.5 565.0Q178 530 178 468V396H196Q213 416 248.0 434.0Q283 452 350 452Q411 452 462.5 426.0Q514 400 546.0 350.5Q578 301 578 231V219Q578 150 545.0 97.5Q512 45 452.0 15.5Q392 -14 312 -14ZM314 100Q377 100 413.5 133.0Q450 166 450 221V229Q450 266 433.5 293.0Q417 320 386.5 335.0Q356 350 314 350Q273 350 242.0 335.0Q211 320 194.5 293.0Q178 266 178 229V221Q178 166 214.5 133.0Q251 100 314 100Z"],"7":[554,26,530,"M131 0V26Q131 65 137.0 92.5Q143 120 163 155L398 570V586H26V700H530V548L282 105Q269 82 264.0 64.0Q259 46 259 20V0Z"],"8":[600,28,572,"M300 -14Q220 -14 158.5 10.0Q97 34 62.5 79.5Q28 125 28 187V199Q28 247 45.0 278.5Q62 310 87.5 328.0Q113 346 136 353V371Q113 379 90.0 397.0Q67 415 52.5 445.0Q38 475 38 517V529Q38 584 70.5 625.5Q103 667 162.0 690.5Q221 714 300 714Q379 714 438.0 690.5Q497 667 529.5 625.5Q562 584 562 529V517Q562 475 547.5 445.0Q533 415 510.5 397.0Q488 379 464 371V353Q488 346 513.0 328.0Q538 310 555.0 278.5Q572 247 572 199V187Q572 125 537.5 79.5Q503 34 441.5 10.0Q380 -14 300 -14ZM300 100Q369 100 406.5 126.5Q444 153 444 197V205Q444 249 407.5 275.5Q371 302 300 302Q230 302 193.0 275.5Q156 249 156 205V197Q156 153 193.5 126.5Q231 100 300 100ZM300 416Q364 416 399.0 439.0Q434 462 434 504V512Q434 554 398.0 577.0Q362 600 300 600Q238 600 202.0 577.0Q166 554 166 512V504Q166 462 201.0 439.0Q236 416 300 416Z"],"9":[618,40,568,"M300 -14Q222 -14 164.5 12.0Q107 38 75.5 87.0Q44 136 44 204H174Q174 162 203.5 131.0Q233 100 300 100Q368 100 404.0 135.5Q440 171 440 232V304H422Q405 284 370.5 266.0Q336 248 268 248Q208 248 156.0 274.0Q104 300 72.0 349.5Q40 399 40 469V481Q40 551 73.0 603.0Q106 655 166.0 684.5Q226 714 306 714Q386 714 445.0 684.0Q504 654 536.0 601.0Q568 548 568 479V240Q568 155 533.5 98.5Q499 42 438.5 14.0Q378 -14 300 -14ZM304 350Q346 350 376.5 365.0Q407 380 423.5 407.0Q440 434 440 471V479Q440 535 403.5 567.5Q367 600 304 600Q241 600 204.5 567.5Q168 535 168 479V471Q168 434 184.5 407.0Q201 380 232.0 365.0Q263 350 304 350Z"],":":[298,54,244,"M150 -14Q109 -14 81.5 12.5Q54 39 54 81Q54 123 81.5 149.5Q109 176 150 176Q190 176 217.0 149.5Q244 123 244 81Q244 39 217.0 12.5Q190 -14 150 -14ZM150 320Q109 320 81.5 346.5Q54 373 54 415Q54 457 81.5 483.5Q109 510 150 510Q190 510 217.0 483.5Q244 457 244 415Q244 373 217.0 346.5Q190 320 150 320Z"],";":[298,54,244,"M150 320Q109 320 81.5 346.5Q54 373 54 415Q54 457 81.5 483.5Q109 510 150 510Q190 510 217.0 483.5Q244 457 244 415Q244 373 217.0 346.5Q190 320 150 320ZM81 -147V-79H120Q166 -79 166 -33V-1H149Q109 -1 82.5 23.0Q56 47 56 84Q56 124 82.5 149.0Q109 174 149 174Q190 174 216.0 148.5Q242 123 242 80V-35Q242 -147 130 -147Z"],"<":[620,100,520,"M520 130 100 272V428L520 570V450L222 359V341L520 250Z"],"=":[620,101,519,"M101 380V494H519V380ZM101 206V320H519V206Z"],">":[620,100,520,"M100 130V250L398 341V359L100 450V570L520 428V272Z"],"?":[578,34,536,"M209 230V254Q209 305 229.5 338.0Q250 371 296 393L313 401Q358 422 382.0 446.0Q406 470 406 510Q406 539 391.5 559.5Q377 580 351.0 591.0Q325 602 290 602Q254 602 225.5 590.0Q197 578 180.5 554.0Q164 530 164 494V472H34V492Q34 561 68.0 611.0Q102 661 160.0 687.5Q218 714 290 714Q361 714 416.5 688.0Q472 662 504.0 616.0Q536 570 536 510Q536 450 514.0 411.5Q492 373 458.5 349.5Q425 326 390 309L373 301Q355 293 348.0 281.5Q341 270 341 248V230ZM279 -14Q239 -14 211.5 12.5Q184 39 184 81Q184 123 211.5 149.5Q239 176 279 176Q320 176 347.0 149.5Q374 123 374 81Q374 39 347.0 12.5Q320 -14 279 -14Z"],"@":[1014,66,952,"M524 -200Q381 -200 278.5 -145.5Q176 -91 121.0 9.0Q66 109 66 246V270Q66 407 120.0 506.5Q174 606 274.0 660.0Q374 714 512 714H534Q660 714 754.0 661.5Q848 609 900.0 515.0Q952 421 952 296V222Q952 117 909.0 58.5Q866 0 780 0H722Q675 0 650.0 19.0Q625 38 625 70V72H607Q599 51 583.5 33.0Q568 15 544.0 4.5Q520 -6 483 -6Q420 -6 374.5 27.5Q329 61 304.5 117.0Q280 173 280 242V258Q280 328 303.5 384.0Q327 440 370.5 473.0Q414 506 473 506Q510 506 534.0 497.0Q558 488 573.0 473.0Q588 458 598 440H616V500H738V146Q738 129 745.0 120.5Q752 112 769 112H773Q802 112 815.0 139.5Q828 167 828 222V294Q828 389 795.5 457.5Q763 526 697.0 563.0Q631 600 530 600H516Q415 600 342.0 562.0Q269 524 229.5 449.5Q190 375 190 266V250Q190 141 230.5 66.0Q271 -9 347.5 -47.5Q424 -86 532 -86H740V-200ZM509 102Q558 102 587.0 140.0Q616 178 616 244V256Q616 322 587.0 360.0Q558 398 509 398Q460 398 432.0 360.0Q404 322 404 256V244Q404 178 432.0 140.0Q460 102 509 102Z"],"A":[634,18,616,"M18 0 202 700H432L616 0H480L442 154H192L154 0ZM223 276H411L326 617H308Z"],"B":[664,46,622,"M46 0V116H138V584H46V700H406Q470 700 517.5 678.5Q565 657 591.5 617.5Q618 578 618 523V513Q618 465 600.0 434.5Q582 404 557.5 387.5Q533 371 511 364V346Q533 340 559.0 323.5Q585 307 603.5 276.0Q622 245 622 195V185Q622 127 595.0 85.5Q568 44 520.5 22.0Q473 0 410 0ZM270 120H394Q437 120 463.5 141.0Q490 162 490 201V211Q490 250 464.0 271.0Q438 292 394 292H270ZM270 412H392Q433 412 459.5 433.0Q486 454 486 491V501Q486 539 460.0 559.5Q434 580 392 580H270Z"],"C":[644,50,602,"M332 -14Q202 -14 126.0 58.5Q50 131 50 266V434Q50 569 126.0 641.5Q202 714 332 714Q461 714 531.5 643.5Q602 573 602 450V444H472V454Q472 516 437.5 556.0Q403 596 332 596Q262 596 222.0 553.0Q182 510 182 436V264Q182 191 222.0 147.5Q262 104 332 104Q403 104 437.5 144.5Q472 185 472 246V264H602V250Q602 127 531.5 56.5Q461 -14 332 -14Z"],"D":[666,46,622,"M46 0V116H138V584H46V700H334Q475 700 548.5 628.5Q622 557 622 416V284Q622 143 548.5 71.5Q475 0 334 0ZM270 120H336Q416 120 453.0 162.0Q490 204 490 280V420Q490 497 453.0 538.5Q416 580 336 580H270Z"],"E":[554,66,522,"M66 0V700H516V580H198V413H488V293H198V120H522V0Z"],"F":[534,66,506,"M66 0V700H506V580H198V411H482V291H198V0Z"],"G":[662,50,602,"M308 -14Q236 -14 177.5 18.5Q119 51 84.5 113.5Q50 176 50 266V434Q50 569 126.0 641.5Q202 714 332 714Q461 714 531.5 645.5Q602 577 602 460V456H472V464Q472 501 456.5 531.0Q441 561 410.0 578.5Q379 596 332 596Q262 596 222.0 553.0Q182 510 182 436V264Q182 191 222.0 146.5Q262 102 334 102Q406 102 439.0 140.0Q472 178 472 236V246H306V358H602V0H480V67H462Q455 50 439.5 31.0Q424 12 393.0 -1.0Q362 -14 308 -14Z"],"H":[656,66,590,"M66 0V700H198V411H458V700H590V0H458V291H198V0Z"],"I":[264,66,198,"M66 0V700H198V0Z"],"J":[610,32,568,"M267 -14Q159 -14 95.5 45.0Q32 104 32 210V276H164V210Q164 163 190.0 136.5Q216 110 263 110Q307 110 331.5 136.0Q356 162 356 210V580H236V700H568V580H488V210Q488 101 429.0 43.5Q370 -14 267 -14Z"],"K":[626,66,622,"M66 0V700H198V422H216L443 700H612L320 355L622 0H448L216 284H198V0Z"],"L":[542,66,518,"M66 0V700H198V120H518V0Z"],"M":[882,66,816,"M66 0V700H311L432 90H450L571 700H816V0H688V603H670L550 0H332L212 603H194V0Z"],"N":[670,66,604,"M66 0V700H317L456 90H474V700H604V0H353L214 610H196V0Z"],"O":[676,50,626,"M338 -14Q206 -14 128.0 58.5Q50 131 50 266V434Q50 569 128.0 641.5Q206 714 338 714Q470 714 548.0 641.5Q626 569 626 434V266Q626 131 548.0 58.5Q470 -14 338 -14ZM338 104Q412 104 453.0 147.0Q494 190 494 262V438Q494 510 453.0 553.0Q412 596 338 596Q265 596 223.5 553.0Q182 510 182 438V262Q182 190 223.5 147.0Q265 104 338 104Z"],"P":[604,66,578,"M66 0V700H354Q420 700 470.5 673.5Q521 647 549.5 599.0Q578 551 578 485V471Q578 406 548.5 357.5Q519 309 468.5 282.5Q418 256 354 256H198V0ZM198 376H341Q388 376 417.0 402.0Q446 428 446 473V483Q446 528 417.0 554.0Q388 580 341 580H198Z"],"Q":[676,50,626,"M338 -14Q206 -14 128.0 58.5Q50 131 50 266V434Q50 569 128.0 641.5Q206 714 338 714Q470 714 548.0 641.5Q626 569 626 434V266Q626 131 548.0 58.5Q470 -14 338 -14ZM338 104Q412 104 453.0 147.0Q494 190 494 262V438Q494 510 453.0 553.0Q412 596 338 596Q265 596 223.5 553.0Q182 510 182 438V262Q182 190 223.5 147.0Q265 104 338 104ZM384 -180Q335 -180 304.5 -149.5Q274 -119 274 -68V0H402V-48Q402 -78 430 -78H489V-180Z"],"R":[632,66,588,"M66 0V700H370Q436 700 485.0 677.0Q534 654 561.0 612.0Q588 570 588 513V501Q588 438 558.0 399.0Q528 360 484 342V324Q524 322 546.0 296.5Q568 271 568 229V0H436V210Q436 234 423.5 249.0Q411 264 382 264H198V0ZM198 384H356Q403 384 429.5 409.5Q456 435 456 477V487Q456 529 430.0 554.5Q404 580 356 580H198Z"],"S":[606,34,574,"M309 -14Q228 -14 166.0 15.0Q104 44 69.0 98.0Q34 152 34 228V256H164V228Q164 165 203.0 133.5Q242 102 309 102Q377 102 410.5 129.0Q444 156 444 198Q444 227 427.5 245.0Q411 263 379.5 274.5Q348 286 303 296L280 301Q208 317 156.5 341.5Q105 366 77.5 406.0Q50 446 50 510Q50 574 80.5 619.5Q111 665 166.5 689.5Q222 714 297 714Q372 714 430.5 688.5Q489 663 522.5 612.5Q556 562 556 486V456H426V486Q426 526 410.5 550.5Q395 575 366.0 586.5Q337 598 297 598Q237 598 208.5 575.5Q180 553 180 514Q180 488 193.5 470.0Q207 452 234.0 440.0Q261 428 303 419L326 414Q401 398 456.5 373.0Q512 348 543.0 307.0Q574 266 574 202Q574 138 541.5 89.5Q509 41 449.5 13.5Q390 -14 309 -14Z"],"T":[588,24,564,"M228 0V580H24V700H564V580H360V0Z"],"U":[672,62,610,"M336 -14Q250 -14 188.5 17.5Q127 49 94.5 107.5Q62 166 62 246V700H194V242Q194 178 230.5 141.0Q267 104 336 104Q405 104 441.5 141.0Q478 178 478 242V700H610V246Q610 166 577.5 107.5Q545 49 483.5 17.5Q422 -14 336 -14Z"],"V":[618,18,600,"M196 0 18 700H154L302 85H316L464 700H600L422 0Z"],"W":[898,30,868,"M122 0 30 700H161L229 92H247L335 700H563L651 92H669L737 700H868L776 0H548L458 622H440L350 0Z"],"X":[644,22,622,"M22 0 227 353 24 700H174L313 447H331L470 700H620L417 353L622 0H472L331 259H313L172 0Z"],"Y":[624,8,616,"M246 0V241L8 700H155L303 400H321L469 700H616L378 241V0Z"],"Z":[576,46,532,"M46 0V168L392 566V582H56V700H530V532L184 134V118H532V0Z"],"[":[358,70,342,"M172 -246Q127 -246 98.5 -217.5Q70 -189 70 -144V654Q70 699 98.5 727.5Q127 756 172 756H342V648H219Q192 648 192 618V-108Q192 -138 219 -138H342V-246Z"],"\\":[388,-16,404,"M278 -200 -16 700H110L404 -200Z"],"]":[358,16,288,"M16 -246V-138H139Q166 -138 166 -108V618Q166 648 139 648H16V756H186Q231 756 259.5 727.5Q288 699 288 654V-144Q288 -189 259.5 -217.5Q231 -246 186 -246Z"],"^":[620,70,550,"M70 424 216 700H404L550 424H410L319 620H301L210 424Z"],"_":[620,65,555,"M65 -162V-48H555V-162Z"],"`":[296,40,256,"M146 552 40 700H182L256 552Z"],"{":[466,36,450,"M280 -246Q235 -246 206.5 -217.5Q178 -189 178 -144V166Q178 195 151 195H36V315H151Q178 315 178 344V654Q178 699 206.5 727.5Q235 756 280 756H450V648H327Q300 648 300 618V344Q300 310 278.5 287.0Q257 264 222 264H206V246H222Q257 246 278.5 223.0Q300 200 300 166V-108Q300 -138 327 -138H450V-246Z"],"|":[258,66,192,"M66 -246V806H192V-246Z"],"}":[466,16,430,"M16 -246V-138H139Q166 -138 166 -108V166Q166 200 187.5 223.0Q209 246 244 246H260V264H244Q209 264 187.5 287.0Q166 310 166 344V618Q166 648 139 648H16V756H186Q231 756 259.5 727.5Q288 699 288 654V344Q288 315 315 315H430V195H315Q288 195 288 166V-144Q288 -189 259.5 -217.5Q231 -246 186 -246Z"],"~":[620,43,576,"M113 237 43 330 163 420Q183 436 205.5 446.5Q228 457 257 457Q286 457 305.5 445.5Q325 434 338 416Q352 397 360.0 389.0Q368 381 381 381Q393 381 403.5 387.5Q414 394 427 404L506 463L576 370L456 280Q436 264 413.5 253.5Q391 243 362 243Q333 243 313.5 254.5Q294 266 281 284Q267 304 259.5 311.5Q252 319 238 319Q226 319 215.5 312.5Q205 306 192 296Z"],"\u00a1":[298,54,244,"M85 -200V266H213V-200ZM150 510Q190 510 217.0 483.5Q244 457 244 415Q244 373 217.0 346.5Q190 320 150 320Q109 320 81.5 346.5Q54 373 54 415Q54 457 81.5 483.5Q109 510 150 510Z"],"\u00a2":[598,50,556,"M307 -14Q235 -14 176.5 16.0Q118 46 84.0 103.0Q50 160 50 241V255Q50 336 84.0 393.0Q118 450 176.5 480.0Q235 510 307 510Q378 510 429.0 485.0Q480 460 511.5 416.5Q543 373 553 318L431 292Q427 322 413.0 346.0Q399 370 373.5 384.0Q348 398 310 398Q272 398 241.5 381.5Q211 365 193.5 332.5Q176 300 176 253V243Q176 196 193.5 163.5Q211 131 241.5 114.5Q272 98 310 98Q367 98 396.5 127.5Q426 157 434 205L556 176Q543 123 511.5 79.5Q480 36 429.0 11.0Q378 -14 307 -14ZM253 -116V612H365V-116Z"],"\u00a3":[638,52,586,"M52 0V114H126V286H56V388H126V494Q126 598 187.5 656.0Q249 714 354 714Q459 714 520.5 656.0Q582 598 582 494V432H456V498Q456 546 428.5 573.0Q401 600 354 600Q308 600 280.0 573.0Q252 546 252 498V388H352V286H252V114H586V0Z"],"\u00a4":[620,38,582,"M115 78 38 155 99 216Q80 245 70.0 278.5Q60 312 60 350Q60 387 70.0 421.0Q80 455 99 484L38 545L115 622L176 561Q205 579 238.5 589.5Q272 600 310 600Q347 600 381.0 589.5Q415 579 444 561L505 622L582 545L521 484Q539 455 549.5 421.0Q560 387 560 350Q560 312 549.5 278.5Q539 245 521 216L582 155L505 78L444 139Q415 120 381.0 110.0Q347 100 310 100Q272 100 238.5 110.0Q205 120 176 139ZM310 208Q350 208 382.0 227.0Q414 246 433.0 278.0Q452 310 452 350Q452 390 433.0 422.0Q414 454 382.0 473.0Q350 492 310 492Q271 492 238.5 473.0Q206 454 187.0 422.0Q168 390 168 350Q168 311 187.0 278.5Q206 246 238.0 227.0Q270 208 310 208Z"],"\u00a5":[620,-2,622,"M244 0V267L223 277L-2 700H148L301 402H319L472 700H622L397 277L376 267V0ZM83 106V208H537V106ZM83 262V364H537V262Z"],"\u00a6":[258,66,192,"M66 366V806H192V366ZM66 -246V194H192V-246Z"],"\u00a7":[474,30,434,"M240 -14Q143 -14 86.5 40.5Q30 95 30 184V198H138V186Q138 142 162.5 115.0Q187 88 239 88Q282 88 303.0 104.0Q324 120 324 152Q324 182 304.0 198.5Q284 215 231 225Q147 240 99.5 279.0Q52 318 52 390Q52 414 57.5 434.5Q63 455 73 472Q52 505 52 550V556Q52 606 75.5 641.0Q99 676 139.5 695.0Q180 714 232 714Q318 714 372.0 669.5Q426 625 426 548V526H318V538Q318 558 310.0 575.0Q302 592 283.5 602.0Q265 612 235 612Q201 612 181.5 597.0Q162 582 162 556Q162 524 191.0 509.5Q220 495 263 487Q353 471 393.5 430.5Q434 390 434 324Q434 274 416 238Q425 222 429.5 203.5Q434 185 434 164V156Q434 81 383.5 33.5Q333 -14 240 -14ZM320 309Q321 311 321.0 313.5Q321 316 321 320Q321 346 302.5 363.0Q284 380 231 389Q214 392 198.0 396.5Q182 401 166 406Q163 400 163 390Q163 359 192.5 345.0Q222 331 263 323Q280 320 293.0 317.0Q306 314 320 309Z"],"\u00a8":[448,40,408,"M327 550Q293 550 269.5 571.5Q246 593 246 630Q246 667 269.5 688.5Q293 710 327 710Q362 710 385.0 688.5Q408 667 408 630Q408 593 385.0 571.5Q362 550 327 550ZM121 550Q87 550 63.5 571.5Q40 593 40 630Q40 667 63.5 688.5Q87 710 121 710Q156 710 179.0 688.5Q202 667 202 630Q202 593 179.0 571.5Q156 550 121 550Z"],"\u00a9":[720,50,670,"M350 -12Q258 -12 190.5 24.0Q123 60 86.5 127.5Q50 195 50 290V410Q50 505 86.5 572.5Q123 640 190.5 676.0Q258 712 350 712H370Q462 712 529.5 676.0Q597 640 633.5 572.5Q670 505 670 410V290Q670 195 633.5 127.5Q597 60 529.5 24.0Q462 -12 370 -12ZM352 84H368Q464 84 516.0 136.5Q568 189 568 288V412Q568 511 516.0 563.5Q464 616 368 616H352Q256 616 204.0 563.5Q152 511 152 412V288Q152 189 204.0 136.5Q256 84 352 84ZM362 154Q298 154 260.0 193.0Q222 232 222 304V398Q222 470 260.0 509.0Q298 548 362 548Q433 548 466.5 509.5Q500 471 500 408V394H406V414Q406 434 395.5 446.0Q385 458 362 458Q340 458 329.0 446.0Q318 434 318 414V288Q318 268 329.0 256.0Q340 244 362 244Q385 244 395.5 256.0Q406 268 406 288V308H500V294Q500 231 466.5 192.5Q433 154 362 154Z"],"\u00ab":[720,52,652,"M646 6 352 180V316L646 490H652V354L471 257V239L652 142V6ZM346 6 52 180V316L346 490H352V354L171 257V239L352 142V6Z"],"\u00ac":[620,100,520,"M408 162V293H100V407H520V162Z"],"\u00ad":[432,68,364,"M68 198V312H364V198Z"],"\u00ae":[516,48,468,"M258 298Q198 298 150.5 324.5Q103 351 75.5 398.0Q48 445 48 506Q48 567 75.5 614.0Q103 661 150.5 687.5Q198 714 258 714Q318 714 365.5 687.5Q413 661 440.5 614.0Q468 567 468 506Q468 445 440.5 398.0Q413 351 365.5 324.5Q318 298 258 298ZM258 340Q333 340 378.5 385.5Q424 431 424 506Q424 581 378.5 626.5Q333 672 258 672Q183 672 137.5 626.5Q92 581 92 506Q92 431 137.5 385.5Q183 340 258 340ZM186 397V619H271Q308 619 327.0 601.0Q346 583 346 559Q346 540 336.5 525.5Q327 511 306 503V493Q323 492 330.5 482.0Q338 472 338 455V397H296V457Q296 478 275 478H228V397ZM228 516H271Q288 516 296.0 526.0Q304 536 304 549Q304 563 296.0 572.0Q288 581 271 581H228Z"],"\u00af":[408,40,368,"M40 566V666H368V566Z"],"\u00b0":[394,32,362,"M197 394Q151 394 113.5 414.5Q76 435 54.0 471.5Q32 508 32 555Q32 601 54.0 637.0Q76 673 113.5 693.5Q151 714 197 714Q243 714 280.5 693.5Q318 673 340.0 637.0Q362 601 362 554Q362 508 340.0 471.5Q318 435 280.5 414.5Q243 394 197 394ZM197 490Q225 490 243.5 508.0Q262 526 262 554Q262 583 243.5 600.5Q225 618 197 618Q169 618 150.5 600.5Q132 583 132 554Q132 526 150.5 508.0Q169 490 197 490Z"],"\u00b1":[620,101,519,"M251 162V294H101V408H251V540H369V408H519V294H369V162ZM101 0V114H519V0Z"],"\u00b2":[364,26,336,"M26 350V394Q26 454 58.0 488.0Q90 522 157 537Q201 547 221.5 560.0Q242 573 242 594Q242 614 226.0 625.0Q210 636 186 636Q162 636 144.0 623.5Q126 611 124 580L30 587Q35 648 78.0 680.0Q121 712 186 712Q251 712 293.5 679.5Q336 647 336 593Q336 539 298.5 512.0Q261 485 197 471Q157 463 141.5 453.0Q126 443 126 426H334V350Z"],"\u00b3":[363,20,337,"M181 338Q115 338 70.0 370.0Q25 402 20 460L113 470Q116 445 135.5 429.5Q155 414 181 414Q210 414 226.5 429.0Q243 444 243 465Q243 487 226.5 498.5Q210 510 179 510H113V576L198 612V626H27V700H335V622L229 572V558Q280 556 308.5 532.5Q337 509 337 461Q337 425 316.5 397.5Q296 370 260.5 354.0Q225 338 181 338Z"],"\u00b4":[296,40,256,"M40 552 114 700H256L150 552Z"],"\u00b6":[614,16,548,"M254 0V284H228Q166 284 118.0 310.5Q70 337 43.0 382.5Q16 428 16 486V498Q16 558 44.0 603.5Q72 649 121.5 674.5Q171 700 234 700H548V0H440V598H362V0ZM222 386H254V598H222Q179 598 151.5 570.0Q124 542 124 495V489Q124 442 153.0 414.0Q182 386 222 386Z"],"\u00b7":[218,14,204,"M110 191Q69 191 41.5 217.5Q14 244 14 286Q14 328 41.5 354.5Q69 381 110 381Q150 381 177.0 354.5Q204 328 204 286Q204 244 177.0 217.5Q150 191 110 191Z"],"\u00b8":[328,40,288,"M155 -214Q123 -214 92.5 -208.0Q62 -202 40 -195L60 -120Q79 -126 100.5 -131.0Q122 -136 149 -136Q169 -136 182.0 -129.0Q195 -122 195 -107Q195 -93 183.5 -86.5Q172 -80 146 -80H108L115 20H201L197 -39Q235 -39 261.5 -60.0Q288 -81 288 -122Q288 -154 269.0 -174.5Q250 -195 219.5 -204.5Q189 -214 155 -214Z"],"\u00b9":[262,16,222,"M130 350V622H116L101 544H16L54 700H222V350Z"],"\u00bb":[720,68,668,"M368 6V142L549 239V257L368 354V490H374L668 316V180L374 6ZM68 6V142L249 239V257L68 354V490H74L368 316V180L74 6Z"],"\u00bc":[830,16,814,"M130 350V622H116L101 544H16L54 700H222V350ZM145 -10 78 45 617 710 684 655ZM660 0V71H458V159L591 350H754V147H814V71H754V0ZM558 147H660V286H646L558 159Z"],"\u00bd":[824,16,796,"M130 350V622H116L101 544H16L54 700H222V350ZM145 -10 78 45 617 710 684 655ZM486 0V44Q486 104 518.0 138.0Q550 172 617 187Q661 197 681.5 210.0Q702 223 702 244Q702 264 686.0 275.0Q670 286 646 286Q622 286 604.0 273.5Q586 261 584 230L490 237Q495 298 538.0 330.0Q581 362 646 362Q711 362 753.5 329.5Q796 297 796 243Q796 189 758.5 162.0Q721 135 657 121Q617 113 601.5 103.0Q586 93 586 76H794V0Z"],"\u00be":[891,20,875,"M181 338Q115 338 70.0 370.0Q25 402 20 460L113 470Q116 445 135.5 429.5Q155 414 181 414Q210 414 226.5 429.0Q243 444 243 465Q243 487 226.5 498.5Q210 510 179 510H113V576L198 612V626H27V700H335V622L229 572V558Q280 556 308.5 532.5Q337 509 337 461Q337 425 316.5 397.5Q296 370 260.5 354.0Q225 338 181 338ZM206 -10 139 45 678 710 745 655ZM721 0V71H519V159L652 350H815V147H875V71H815V0ZM619 147H721V286H707L619 159Z"],"\u00bf":[578,42,544,"M288 -214Q217 -214 161.5 -188.0Q106 -162 74.0 -116.0Q42 -70 42 -10Q42 50 64.0 88.5Q86 127 119.5 151.0Q153 175 188 191L205 199Q223 207 230.0 218.5Q237 230 237 252V266H369V246Q369 195 349.0 162.0Q329 129 282 107L265 99Q220 78 196.0 54.5Q172 31 172 -10Q172 -39 186.5 -59.5Q201 -80 227.0 -91.0Q253 -102 288 -102Q324 -102 352.5 -90.0Q381 -78 397.5 -54.0Q414 -30 414 6V28H544V8Q544 -61 510.0 -110.5Q476 -160 418.0 -187.0Q360 -214 288 -214ZM299 510Q340 510 367.0 483.5Q394 457 394 415Q394 373 367.0 346.5Q340 320 299 320Q259 320 231.5 346.5Q204 373 204 415Q204 457 231.5 483.5Q259 510 299 510Z"],"\u00c0":[634,18,616,"M18 0 202 700H432L616 0H480L442 154H192L154 0ZM223 276H411L326 617H308ZM283 758 179 888H325L395 758Z"],"\u00c1":[634,18,616,"M18 0 202 700H432L616 0H480L442 154H192L154 0ZM223 276H411L326 617H308ZM239 758 309 888H455L351 758Z"],"\u00c2":[634,18,616,"M18 0 202 700H432L616 0H480L442 154H192L154 0ZM223 276H411L326 617H308ZM125 758 239 888H395L509 758H375L326 824H308L259 758Z"],"\u00c3":[634,18,616,"M18 0 202 700H432L616 0H480L442 154H192L154 0ZM223 276H411L326 617H308ZM200 746 136 797 168 840Q186 864 206.5 877.0Q227 890 255 890Q279 890 294.0 883.0Q309 876 326 862Q336 854 346.5 845.5Q357 837 372 837Q388 837 398.0 847.0Q408 857 417 868L434 890L498 839L466 796Q448 772 427.5 759.0Q407 746 379 746Q355 746 340.0 753.0Q325 760 308 774Q298 782 287.5 790.5Q277 799 262 799Q246 799 236.0 789.0Q226 779 217 768Z"],"\u00c4":[634,18,616,"M18 0 202 700H432L616 0H480L442 154H192L154 0ZM223 276H411L326 617H308ZM428 754Q394 754 370.5 775.5Q347 797 347 834Q347 871 370.5 892.5Q394 914 428 914Q463 914 486.0 892.5Q509 871 509 834Q509 797 486.0 775.5Q463 754 428 754ZM206 754Q172 754 148.5 775.5Q125 797 125 834Q125 871 148.5 892.5Q172 914 206 914Q241 914 264.0 892.5Q287 871 287 834Q287 797 264.0 775.5Q241 754 206 754Z"],"\u00c5":[634,18,616,"M18 0 202 700H432L616 0H480L442 154H192L154 0ZM223 276H411L326 617H308ZM317 748Q274 748 243.5 776.5Q213 805 213 848Q213 891 243.0 919.5Q273 948 317 948Q361 948 391.0 920.0Q421 892 421 848Q421 802 389.5 775.0Q358 748 317 748ZM317 818Q331 818 339.0 826.5Q347 835 347 848Q347 861 339.0 869.5Q331 878 317 878Q304 878 295.5 869.5Q287 861 287 848Q287 835 295.5 826.5Q304 818 317 818Z"],"\u00c6":[821,18,789,"M375 0V700H783V580H505V413H755V293H505V120H789V0ZM18 0 252 700H375V630H357L242 276H375V154H203L153 0Z"],"\u00c7":[644,50,602,"M332 -14Q202 -14 126.0 58.5Q50 131 50 266V434Q50 569 126.0 641.5Q202 714 332 714Q461 714 531.5 643.5Q602 573 602 450V444H472V454Q472 516 437.5 556.0Q403 596 332 596Q262 596 222.0 553.0Q182 510 182 436V264Q182 191 222.0 147.5Q262 104 332 104Q403 104 437.5 144.5Q472 185 472 246V264H602V250Q602 127 531.5 56.5Q461 -14 332 -14ZM332 -214Q300 -214 269.5 -208.0Q239 -202 217 -195L237 -120Q256 -126 277.5 -131.0Q299 -136 326 -136Q346 -136 359.0 -129.0Q372 -122 372 -107Q372 -93 360.5 -86.5Q349 -80 323 -80H285L292 20H378L374 -39Q412 -39 438.5 -60.0Q465 -81 465 -122Q465 -154 446.0 -174.5Q427 -195 396.5 -204.5Q366 -214 332 -214Z"],"\u00c8":[554,66,522,"M66 0V700H516V580H198V413H488V293H198V120H522V0ZM262 758 158 888H304L374 758Z"],"\u00c9":[554,66,522,"M66 0V700H516V580H198V413H488V293H198V120H522V0ZM218 758 288 888H434L330 758Z"],"\u00ca":[554,66,522,"M66 0V700H516V580H198V413H488V293H198V120H522V0ZM104 758 218 888H374L488 758H354L305 824H287L238 758Z"],"\u00cb":[554,66,522,"M66 0V700H516V580H198V413H488V293H198V120H522V0ZM407 754Q373 754 349.5 775.5Q326 797 326 834Q326 871 349.5 892.5Q373 914 407 914Q442 914 465.0 892.5Q488 871 488 834Q488 797 465.0 775.5Q442 754 407 754ZM185 754Q151 754 127.5 775.5Q104 797 104 834Q104 871 127.5 892.5Q151 914 185 914Q220 914 243.0 892.5Q266 871 266 834Q266 797 243.0 775.5Q220 754 185 754Z"],"\u00cc":[264,-6,210,"M66 0V700H198V0ZM98 758 -6 888H140L210 758Z"],"\u00cd":[264,54,270,"M66 0V700H198V0ZM54 758 124 888H270L166 758Z"],"\u00ce":[264,-60,324,"M66 0V700H198V0ZM-60 758 54 888H210L324 758H190L141 824H123L74 758Z"],"\u00cf":[264,-60,324,"M66 0V700H198V0ZM243 754Q209 754 185.5 775.5Q162 797 162 834Q162 871 185.5 892.5Q209 914 243 914Q278 914 301.0 892.5Q324 871 324 834Q324 797 301.0 775.5Q278 754 243 754ZM21 754Q-13 754 -36.5 775.5Q-60 797 -60 834Q-60 871 -36.5 892.5Q-13 914 21 914Q56 914 79.0 892.5Q102 871 102 834Q102 797 79.0 775.5Q56 754 21 754Z"],"\u00d0":[666,46,622,"M46 0V116H138V584H46V700H334Q475 700 548.5 628.5Q622 557 622 416V284Q622 143 548.5 71.5Q475 0 334 0ZM270 120H336Q416 120 453.0 162.0Q490 204 490 280V420Q490 497 453.0 538.5Q416 580 336 580H270ZM46 306V396H386V306Z"],"\u00d1":[670,66,604,"M66 0V700H317L456 90H474V700H604V0H353L214 610H196V0ZM217 746 153 797 185 840Q203 864 223.5 877.0Q244 890 272 890Q296 890 311.0 883.0Q326 876 343 862Q353 854 363.5 845.5Q374 837 389 837Q405 837 415.0 847.0Q425 857 434 868L451 890L515 839L483 796Q465 772 444.5 759.0Q424 746 396 746Q372 746 357.0 753.0Q342 760 325 774Q315 782 304.5 790.5Q294 799 279 799Q263 799 253.0 789.0Q243 779 234 768Z"],"\u00d2":[676,50,626,"M338 -14Q206 -14 128.0 58.5Q50 131 50 266V434Q50 569 128.0 641.5Q206 714 338 714Q470 714 548.0 641.5Q626 569 626 434V266Q626 131 548.0 58.5Q470 -14 338 -14ZM338 104Q412 104 453.0 147.0Q494 190 494 262V438Q494 510 453.0 553.0Q412 596 338 596Q265 596 223.5 553.0Q182 510 182 438V262Q182 190 223.5 147.0Q265 104 338 104ZM304 758 200 888H346L416 758Z"],"\u00d3":[676,50,626,"M338 -14Q206 -14 128.0 58.5Q50 131 50 266V434Q50 569 128.0 641.5Q206 714 338 714Q470 714 548.0 641.5Q626 569 626 434V266Q626 131 548.0 58.5Q470 -14 338 -14ZM338 104Q412 104 453.0 147.0Q494 190 494 262V438Q494 510 453.0 553.0Q412 596 338 596Q265 596 223.5 553.0Q182 510 182 438V262Q182 190 223.5 147.0Q265 104 338 104ZM260 758 330 888H476L372 758Z"],"\u00d4":[676,50,626,"M338 -14Q206 -14 128.0 58.5Q50 131 50 266V434Q50 569 128.0 641.5Q206 714 338 714Q470 714 548.0 641.5Q626 569 626 434V266Q626 131 548.0 58.5Q470 -14 338 -14ZM338 104Q412 104 453.0 147.0Q494 190 494 262V438Q494 510 453.0 553.0Q412 596 338 596Q265 596 223.5 553.0Q182 510 182 438V262Q182 190 223.5 147.0Q265 104 338 104ZM146 758 260 888H416L530 758H396L347 824H329L280 758Z"],"\u00d5":[676,50,626,"M338 -14Q206 -14 128.0 58.5Q50 131 50 266V434Q50 569 128.0 641.5Q206 714 338 714Q470 714 548.0 641.5Q626 569 626 434V266Q626 131 548.0 58.5Q470 -14 338 -14ZM338 104Q412 104 453.0 147.0Q494 190 494 262V438Q494 510 453.0 553.0Q412 596 338 596Q265 596 223.5 553.0Q182 510 182 438V262Q182 190 223.5 147.0Q265 104 338 104ZM221 746 157 797 189 840Q207 864 227.5 877.0Q248 890 276 890Q300 890 315.0 883.0Q330 876 347 862Q357 854 367.5 845.5Q378 837 393 837Q409 837 419.0 847.0Q429 857 438 868L455 890L519 839L487 796Q469 772 448.5 759.0Q428 746 400 746Q376 746 361.0 753.0Q346 760 329 774Q319 782 308.5 790.5Q298 799 283 799Q267 799 257.0 789.0Q247 779 238 768Z"],"\u00d6":[676,50,626,"M338 -14Q206 -14 128.0 58.5Q50 131 50 266V434Q50 569 128.0 641.5Q206 714 338 714Q470 714 548.0 641.5Q626 569 626 434V266Q626 131 548.0 58.5Q470 -14 338 -14ZM338 104Q412 104 453.0 147.0Q494 190 494 262V438Q494 510 453.0 553.0Q412 596 338 596Q265 596 223.5 553.0Q182 510 182 438V262Q182 190 223.5 147.0Q265 104 338 104ZM449 754Q415 754 391.5 775.5Q368 797 368 834Q368 871 391.5 892.5Q415 914 449 914Q484 914 507.0 892.5Q530 871 530 834Q530 797 507.0 775.5Q484 754 449 754ZM227 754Q193 754 169.5 775.5Q146 797 146 834Q146 871 169.5 892.5Q193 914 227 914Q262 914 285.0 892.5Q308 871 308 834Q308 797 285.0 775.5Q262 754 227 754Z"],"\u00d7":[620,96,524,"M177 138 96 219 228 350 96 481 177 562 310 431 443 562 524 481 392 350 524 219 443 138 310 269Z"],"\u00d8":[676,50,626,"M338 -14Q206 -14 128.0 58.5Q50 131 50 266V434Q50 569 128.0 641.5Q206 714 338 714Q470 714 548.0 641.5Q626 569 626 434V266Q626 131 548.0 58.5Q470 -14 338 -14ZM338 104Q412 104 453.0 147.0Q494 190 494 262V438Q494 510 453.0 553.0Q412 596 338 596Q265 596 223.5 553.0Q182 510 182 438V262Q182 190 223.5 147.0Q265 104 338 104ZM207 -93 124 -59 470 781 553 747Z"],"\u00d9":[672,62,610,"M336 -14Q250 -14 188.5 17.5Q127 49 94.5 107.5Q62 166 62 246V700H194V242Q194 178 230.5 141.0Q267 104 336 104Q405 104 441.5 141.0Q478 178 478 242V700H610V246Q610 166 577.5 107.5Q545 49 483.5 17.5Q422 -14 336 -14ZM302 758 198 888H344L414 758Z"],"\u00da":[672,62,610,"M336 -14Q250 -14 188.5 17.5Q127 49 94.5 107.5Q62 166 62 246V700H194V242Q194 178 230.5 141.0Q267 104 336 104Q405 104 441.5 141.0Q478 178 478 242V700H610V246Q610 166 577.5 107.5Q545 49 483.5 17.5Q422 -14 336 -14ZM258 758 328 888H474L370 758Z"],"\u00db":[672,62,610,"M336 -14Q250 -14 188.5 17.5Q127 49 94.5 107.5Q62 166 62 246V700H194V242Q194 178 230.5 141.0Q267 104 336 104Q405 104 441.5 141.0Q478 178 478 242V700H610V246Q610 166 577.5 107.5Q545 49 483.5 17.5Q422 -14 336 -14ZM144 758 258 888H414L528 758H394L345 824H327L278 758Z"],"\u00dc":[672,62,610,"M336 -14Q250 -14 188.5 17.5Q127 49 94.5 107.5Q62 166 62 246V700H194V242Q194 178 230.5 141.0Q267 104 336 104Q405 104 441.5 141.0Q478 178 478 242V700H610V246Q610 166 577.5 107.5Q545 49 483.5 17.5Q422 -14 336 -14ZM447 754Q413 754 389.5 775.5Q366 797 366 834Q366 871 389.5 892.5Q413 914 447 914Q482 914 505.0 892.5Q528 871 528 834Q528 797 505.0 775.5Q482 754 447 754ZM225 754Q191 754 167.5 775.5Q144 797 144 834Q144 871 167.5 892.5Q191 914 225 914Q260 914 283.0 892.5Q306 871 306 834Q306 797 283.0 775.5Q260 754 225 754Z"],"\u00dd":[624,8,616,"M246 0V241L8 700H155L303 400H321L469 700H616L378 241V0ZM234 758 304 888H450L346 758Z"],"\u00de":[604,66,578,"M198 138V258H341Q388 258 417.0 284.0Q446 310 446 355V365Q446 410 417.0 436.0Q388 462 341 462H198V582H354Q420 582 470.5 555.5Q521 529 549.5 481.0Q578 433 578 367V353Q578 288 548.5 239.5Q519 191 468.5 164.5Q418 138 354 138ZM66 0V700H198V0Z"],"\u00f7":[620,101,519,"M101 293V407H519V293ZM310 73Q274 73 249.0 98.5Q224 124 224 159Q224 194 249.0 219.5Q274 245 310 245Q346 245 371.0 219.5Q396 194 396 159Q396 124 371.0 98.5Q346 73 310 73ZM310 455Q274 455 249.0 480.5Q224 506 224 541Q224 576 249.0 601.5Q274 627 310 627Q346 627 371.0 601.5Q396 576 396 541Q396 506 371.0 480.5Q346 455 310 455Z"]},{" ":[257,0,0,""],"!":[253,58,194,"M86 187V700H167V187ZM126 -14Q97 -14 77.5 5.0Q58 24 58 54Q58 84 77.5 103.0Q97 122 126 122Q156 122 175.0 103.0Q194 84 194 54Q194 24 175.0 5.0Q156 -14 126 -14Z"],"\"":[425,58,366,"M75 468V518H104Q140 518 140 554V586H126Q97 586 77.5 604.0Q58 622 58 649Q58 678 77.5 696.0Q97 714 126 714Q155 714 174.0 695.0Q193 676 193 647V554Q193 468 107 468ZM248 468V518H277Q313 518 313 554V586H299Q270 586 250.5 604.0Q231 622 231 649Q231 678 250.5 696.0Q270 714 299 714Q328 714 347.0 695.0Q366 676 366 647V554Q366 468 280 468Z"],"#":[628,43,585,"M169 0V204H43V273H169V427H43V496H169V700H242V496H385V700H458V496H585V427H458V273H585V204H458V0H385V204H242V0ZM242 273H385V427H242Z"],"$":[613,48,564,"M313 -14Q237 -14 177.0 13.0Q117 40 82.5 94.5Q48 149 48 231V252H131V231Q131 144 182.0 101.5Q233 59 313 59Q395 59 438.0 96.0Q481 133 481 189Q481 228 462.0 251.0Q443 274 408.0 288.5Q373 303 326 314L273 327Q212 343 165.0 366.0Q118 389 91.5 426.5Q65 464 65 523Q65 582 95.0 625.0Q125 668 178.0 691.0Q231 714 302 714Q373 714 429.0 689.5Q485 665 518.0 617.5Q551 570 551 498V456H468V498Q468 549 446.5 580.0Q425 611 387.5 626.0Q350 641 302 641Q233 641 191.0 610.5Q149 580 149 524Q149 487 166.5 464.0Q184 441 217.0 426.5Q250 412 296 401L349 388Q409 375 458.0 352.5Q507 330 535.5 291.5Q564 253 564 191Q564 129 533.0 83.0Q502 37 445.5 11.5Q389 -14 313 -14ZM275 -116V816H352V-116Z"],"%":[772,35,738,"M135 -14 81 29 638 714 691 671ZM579 -13Q506 -13 462.5 29.5Q419 72 419 145V151Q419 224 462.5 266.5Q506 309 579 309Q650 309 694.0 266.5Q738 224 738 151V145Q738 72 694.5 29.5Q651 -13 579 -13ZM579 45Q621 45 645.5 72.0Q670 99 670 142V154Q670 198 645.5 224.5Q621 251 579 251Q536 251 511.5 224.5Q487 198 487 154V142Q487 99 511.5 72.0Q536 45 579 45ZM194 391Q121 391 78.0 434.0Q35 477 35 549V555Q35 628 78.0 670.5Q121 713 194 713Q266 713 309.5 670.5Q353 628 353 555V549Q353 477 309.5 434.0Q266 391 194 391ZM194 449Q236 449 261.0 476.0Q286 503 286 546V558Q286 602 261.0 628.5Q236 655 194 655Q151 655 126.5 628.5Q102 602 102 558V546Q102 503 126.5 476.0Q151 449 194 449Z"],"&":[604,44,579,"M250 0Q192 0 145.0 22.0Q98 44 71.0 85.0Q44 126 44 185Q44 229 61.0 262.0Q78 295 105.5 316.5Q133 338 164 349V360Q118 374 84.0 411.5Q50 449 50 514Q50 574 78.0 616.0Q106 658 152.0 679.0Q198 700 254 700H380V632H264Q208 632 169.5 601.5Q131 571 131 509Q131 467 149.5 440.0Q168 413 198.0 400.5Q228 388 264 388H402V495H481V388H579V319H481V0ZM260 68H402V319H260Q203 319 163.5 288.5Q124 258 124 194Q124 130 164.5 99.0Q205 68 260 68Z"],"'":[251,58,193,"M75 468V518H104Q140 518 140 554V586H126Q97 586 77.5 604.0Q58 622 58 649Q58 678 77.5 696.0Q97 714 126 714Q155 714 174.0 695.0Q193 676 193 647V554Q193 468 107 468Z"],"(":[379,60,369,"M369 -235Q273 -235 203.5 -201.0Q134 -167 97.0 -94.5Q60 -22 60 93V417Q60 533 97.0 605.0Q134 677 203.5 711.0Q273 745 369 745V676Q250 675 193.0 610.5Q136 546 136 412V98Q136 -35 193.0 -100.0Q250 -165 369 -166Z"],")":[377,7,317,"M7 -235V-166Q128 -165 184.0 -100.0Q240 -35 240 98V412Q240 546 184.0 610.5Q128 675 7 676V745Q104 745 173.0 711.0Q242 677 279.5 605.0Q317 533 317 417V93Q317 -22 279.5 -94.5Q242 -167 173.0 -201.0Q104 -235 7 -235Z"],"*":[520,47,473,"M47 460V514H132L201 505L206 516L150 558L90 619L128 656L188 596L231 541L242 546L233 615V700H287V615L278 546L289 541L332 596L392 656L430 619L370 558L314 516L319 505L388 514H473V460H388L319 468L314 458L370 415L430 355L392 317L332 377L289 433L278 428L287 359V274H233V359L242 428L231 433L188 377L128 317L90 355L150 415L206 458L201 468L132 460Z"],"+":[620,100,520,"M272 140V314H100V386H272V560H348V386H520V314H348V140Z"],",":[251,58,193,"M75 -125V-75H104Q140 -75 140 -39V-7H126Q97 -7 77.5 11.0Q58 29 58 56Q58 85 77.5 103.0Q97 121 126 121Q155 121 174.0 102.0Q193 83 193 54V-39Q193 -125 107 -125Z"],"-":[455,79,375,"M79 221V294H375V221Z"],".":[253,58,194,"M126 -14Q97 -14 77.5 5.0Q58 24 58 54Q58 84 77.5 103.0Q97 122 126 122Q156 122 175.0 103.0Q194 84 194 54Q194 24 175.0 5.0Q156 -14 126 -14Z"],"/":[370,0,373,"M0 -200 294 700H373L79 -200Z"],"0":[641,60,581,"M320 -14Q201 -14 130.5 56.5Q60 127 60 268V432Q60 572 130.5 643.0Q201 714 320 714Q440 714 510.5 643.0Q581 572 581 432V268Q581 127 510.5 56.5Q440 -14 320 -14ZM320 59Q410 59 455.0 113.0Q500 167 500 264V437Q500 534 454.0 587.5Q408 641 320 641Q232 641 186.5 587.0Q141 533 141 437V264Q141 166 186.0 112.5Q231 59 320 59Z"],"1":[418,18,338,"M257 0V646H242L106 397H18L185 700H338V0Z"],"2":[603,53,554,"M53 0V73Q53 148 79.5 193.0Q106 238 153.5 265.5Q201 293 267 313L322 330Q367 344 401.0 364.5Q435 385 454.0 416.5Q473 448 473 494V498Q473 564 427.0 602.5Q381 641 309 641Q233 641 185.0 600.5Q137 560 137 478V464H57V477Q57 553 90.0 606.0Q123 659 180.0 686.5Q237 714 309 714Q381 714 436.5 687.0Q492 660 523.0 612.0Q554 564 554 500V491Q554 423 527.0 378.5Q500 334 452.5 306.0Q405 278 341 258L287 241Q236 225 202.5 207.5Q169 190 152.0 163.0Q135 136 135 90V73H548V0Z"],"3":[604,45,553,"M303 -14Q229 -14 170.5 14.0Q112 42 78.5 95.0Q45 148 45 223V242H126V224Q126 147 175.0 103.0Q224 59 303 59Q383 59 427.5 100.5Q472 142 472 205V213Q472 259 450.0 287.5Q428 316 390.5 329.5Q353 343 308 343H194V444L461 615V627H62V700H547V587L286 419V407H336Q395 407 444.5 385.5Q494 364 523.5 321.5Q553 279 553 215V204Q553 138 522.0 89.0Q491 40 435.0 13.0Q379 -14 303 -14Z"],"4":[625,32,598,"M397 0V143H32V239L326 700H478V216H598V143H478V0ZM113 216H397V651H383L113 228Z"],"5":[599,51,551,"M302 -14Q225 -14 169.0 15.5Q113 45 82.0 97.5Q51 150 51 219V231H132V222Q132 143 178.0 101.0Q224 59 300 59Q380 59 425.0 104.0Q470 149 470 227V236Q470 311 426.5 355.5Q383 400 314 400Q274 400 248.0 387.5Q222 375 207.0 356.5Q192 338 182 321H72V700H532V627H153V385H167Q178 405 197.5 424.0Q217 443 250.0 456.0Q283 469 332 469Q393 469 442.5 441.0Q492 413 521.5 361.0Q551 309 551 237V226Q551 155 521.0 101.0Q491 47 435.0 16.5Q379 -14 302 -14Z"],"6":[612,60,561,"M310 -14Q238 -14 181.5 14.5Q125 43 92.5 96.0Q60 149 60 222V466Q60 545 91.0 600.0Q122 655 178.5 684.5Q235 714 313 714Q390 714 444.5 686.5Q499 659 527.5 611.5Q556 564 556 502H474Q474 564 434.0 602.5Q394 641 313 641Q231 641 186.0 596.5Q141 552 141 474V377H155Q173 407 215.0 432.5Q257 458 332 458Q395 458 447.0 430.0Q499 402 530.0 351.0Q561 300 561 230V218Q561 147 528.5 95.0Q496 43 439.0 14.5Q382 -14 310 -14ZM310 59Q386 59 433.0 102.0Q480 145 480 219V227Q480 277 458.5 313.0Q437 349 399.0 369.5Q361 390 310 390Q260 390 222.0 369.5Q184 349 162.5 313.0Q141 277 141 227V219Q141 145 188.0 102.0Q235 59 310 59Z"],"7":[564,32,533,"M152 0V25Q152 60 158.0 84.0Q164 108 181 141L448 616V627H32V700H533V604L254 104Q242 83 237.5 66.0Q233 49 233 23V0Z"],"8":[623,46,576,"M311 -14Q230 -14 170.5 10.5Q111 35 78.5 79.5Q46 124 46 184V195Q46 247 68.0 281.0Q90 315 121.5 333.5Q153 352 180 357V370Q153 378 124.5 396.0Q96 414 77.5 445.0Q59 476 59 521V532Q59 589 91.5 629.5Q124 670 181.0 692.0Q238 714 311 714Q385 714 441.5 692.0Q498 670 530.5 629.5Q563 589 563 532V521Q563 476 545.0 445.0Q527 414 499.0 396.0Q471 378 443 370V357Q471 352 502.0 333.5Q533 315 554.5 281.0Q576 247 576 195V184Q576 124 544.0 79.5Q512 35 452.5 10.5Q393 -14 311 -14ZM311 59Q396 59 445.5 92.0Q495 125 495 188V196Q495 259 446.0 292.0Q397 325 311 325Q226 325 177.0 292.0Q128 259 128 196V188Q128 125 177.5 92.0Q227 59 311 59ZM311 398Q391 398 436.5 428.5Q482 459 482 515V523Q482 580 436.0 610.5Q390 641 311 641Q232 641 186.0 610.5Q140 580 140 523V515Q140 459 186.0 428.5Q232 398 311 398Z"],"9":[612,51,552,"M299 -14Q222 -14 167.5 13.5Q113 41 85.0 89.0Q57 137 57 198H138Q138 136 179.0 97.5Q220 59 299 59Q382 59 426.5 103.5Q471 148 471 226V323H458Q439 293 397.5 267.5Q356 242 281 242Q218 242 165.5 270.0Q113 298 82.0 349.0Q51 400 51 470V482Q51 554 84.0 605.5Q117 657 173.5 685.5Q230 714 302 714Q375 714 431.5 685.5Q488 657 520.0 604.5Q552 552 552 478V234Q552 156 521.5 100.5Q491 45 434.0 15.5Q377 -14 299 -14ZM302 310Q352 310 390.0 330.5Q428 351 449.5 387.5Q471 424 471 473V481Q471 556 424.5 598.5Q378 641 302 641Q226 641 179.0 598.5Q132 556 132 481V473Q132 424 153.5 387.5Q175 351 213.5 330.5Q252 310 302 310Z"],":":[253,58,194,"M126 -14Q97 -14 77.5 5.0Q58 24 58 54Q58 84 77.5 103.0Q97 122 126 122Q156 122 175.0 103.0Q194 84 194 54Q194 24 175.0 5.0Q156 -14 126 -14ZM126 367Q97 367 77.5 386.0Q58 405 58 435Q58 465 77.5 484.0Q97 503 126 503Q156 503 175.0 484.0Q194 465 194 435Q194 405 175.0 386.0Q156 367 126 367Z"],";":[253,58,194,"M126 367Q97 367 77.5 386.0Q58 405 58 435Q58 465 77.5 484.0Q97 503 126 503Q156 503 175.0 484.0Q194 465 194 435Q194 405 175.0 386.0Q156 367 126 367ZM76 -125V-75H105Q141 -75 141 -39V-7H127Q98 -7 78.5 11.0Q59 29 59 56Q59 85 78.5 103.0Q98 121 127 121Q156 121 175.0 102.0Q194 83 194 54V-39Q194 -125 108 -125Z"],"<":[620,100,520,"M520 130 100 299V401L520 570V486L181 356V344L520 214Z"],"=":[620,100,520,"M100 389V461H520V389ZM100 239V311H520V239Z"],">":[620,100,520,"M100 130V214L440 344V356L100 486V570L520 401V299Z"],"?":[580,43,534,"M237 187V248Q237 294 254.0 320.5Q271 347 314 366L342 378Q394 400 423.0 430.5Q452 461 452 516Q452 557 431.0 585.0Q410 613 374.0 628.0Q338 643 293 643Q248 643 209.5 627.5Q171 612 147.5 580.5Q124 549 124 501V466H43V501Q43 570 75.5 617.5Q108 665 164.5 689.5Q221 714 293 714Q364 714 418.5 688.5Q473 663 503.5 618.5Q534 574 534 516Q534 459 512.5 421.5Q491 384 457.0 359.5Q423 335 382 317L355 305Q336 297 328.0 284.0Q320 271 320 247V187ZM280 -14Q250 -14 231.0 5.0Q212 24 212 54Q212 84 231.0 103.0Q250 122 280 122Q309 122 328.5 103.0Q348 84 348 54Q348 24 328.5 5.0Q309 -14 280 -14Z"],"@":[1026,77,953,"M532 -200Q398 -200 295.5 -148.0Q193 -96 135.0 2.5Q77 101 77 242V263Q77 403 132.0 501.5Q187 600 285.5 652.0Q384 704 514 704H535Q659 704 753.0 653.5Q847 603 900.0 510.0Q953 417 953 287V253Q953 126 906.5 63.0Q860 0 775 0H742Q701 0 680.0 18.5Q659 37 659 68V78H645Q637 57 619.5 36.5Q602 16 572.5 2.0Q543 -12 497 -12Q438 -12 391.0 20.0Q344 52 317.5 108.0Q291 164 291 233V251Q291 322 317.0 377.0Q343 432 389.0 464.0Q435 496 494 496Q539 496 568.0 483.5Q597 471 614.0 452.0Q631 433 641 414H655V484H732V96Q732 81 737.5 75.0Q743 69 757 69H769Q825 69 849.5 112.5Q874 156 874 257V285Q874 396 833.0 473.5Q792 551 716.0 592.0Q640 633 534 633H517Q408 633 327.0 591.0Q246 549 201.0 466.0Q156 383 156 260V244Q156 122 203.5 38.5Q251 -45 337.0 -87.0Q423 -129 536 -129H732V-200ZM512 59Q575 59 615.0 106.0Q655 153 655 237V247Q655 331 615.0 378.5Q575 426 512 426Q449 426 409.0 378.0Q369 330 369 248V236Q369 155 409.0 107.0Q449 59 512 59Z"],"A":[630,25,605,"M25 0 241 700H389L605 0H518L464 177H166L112 0ZM187 253H442L322 649H308Z"],"B":[661,47,608,"M47 0V75H145V625H47V700H398Q459 700 506.5 678.0Q554 656 580.5 616.5Q607 577 607 524V516Q607 467 588.0 435.5Q569 404 543.0 386.5Q517 369 492 361V347Q517 341 544.0 323.5Q571 306 589.5 274.0Q608 242 608 193V183Q608 126 580.5 84.5Q553 43 505.5 21.5Q458 0 397 0ZM229 76H388Q454 76 489.0 107.0Q524 138 524 191V200Q524 253 489.0 284.0Q454 315 388 315H229ZM229 391H391Q451 391 487.0 421.5Q523 452 523 502V512Q523 563 487.5 593.5Q452 624 391 624H229Z"],"C":[642,60,590,"M333 -14Q208 -14 134.0 58.5Q60 131 60 270V430Q60 569 134.0 641.5Q208 714 333 714Q457 714 523.5 645.0Q590 576 590 456V451H507V459Q507 538 464.5 588.5Q422 639 333 639Q244 639 194.0 584.5Q144 530 144 432V268Q144 170 194.0 115.5Q244 61 333 61Q422 61 464.5 111.5Q507 162 507 241V257H590V244Q590 124 523.5 55.0Q457 -14 333 -14Z"],"D":[663,47,609,"M47 0V75H145V625H47V700H320Q458 700 533.5 630.0Q609 560 609 415V285Q609 139 533.5 69.5Q458 0 320 0ZM229 76H320Q422 76 474.0 126.0Q526 176 526 281V418Q526 525 474.0 574.0Q422 623 320 623H229Z"],"E":[563,80,516,"M80 0V700H511V624H164V390H483V314H164V76H516V0Z"],"F":[540,80,503,"M80 0V700H503V624H164V389H476V313H164V0Z"],"G":[660,60,587,"M324 -14Q246 -14 186.5 18.5Q127 51 93.5 114.0Q60 177 60 270V430Q60 569 134.0 641.5Q208 714 333 714Q457 714 522.0 646.0Q587 578 587 464V459H504V466Q504 516 486.0 555.0Q468 594 430.0 616.5Q392 639 333 639Q244 639 194.0 584.5Q144 530 144 432V268Q144 170 194.0 115.5Q244 61 334 61Q422 61 463.5 111.0Q505 161 505 244V261H293V333H587V0H511V76H497Q486 54 466.0 33.0Q446 12 412.0 -1.0Q378 -14 324 -14Z"],"H":[656,80,576,"M80 0V700H164V389H492V700H576V0H492V313H164V0Z"],"I":[244,80,164,"M80 0V700H164V0Z"],"J":[594,41,550,"M263 -14Q160 -14 100.5 44.0Q41 102 41 210V264H124V210Q124 145 158.5 104.0Q193 63 262 63Q332 63 361.0 103.5Q390 144 390 210V624H267V700H550V624H474V210Q474 101 420.0 43.5Q366 -14 263 -14Z"],"K":[610,80,598,"M80 0V700H164V395H178L474 700H586L245 354L598 0H483L178 311H164V0Z"],"L":[546,80,518,"M80 0V700H164V76H518V0Z"],"M":[865,80,785,"M80 0V700H240L426 53H439L625 700H785V0H704V645H690L505 0H360L175 645H161V0Z"],"N":[664,80,583,"M80 0V700H243L487 53H500V700H583V0H420L177 648H163V0Z"],"O":[669,60,609,"M334 -14Q209 -14 134.5 58.5Q60 131 60 270V430Q60 569 134.5 641.5Q209 714 334 714Q460 714 534.5 641.5Q609 569 609 430V270Q609 131 534.5 58.5Q460 -14 334 -14ZM334 61Q425 61 475.0 115.5Q525 170 525 267V433Q525 530 475.0 584.5Q425 639 334 639Q244 639 194.0 584.5Q144 530 144 433V267Q144 170 194.0 115.5Q244 61 334 61Z"],"P":[601,80,568,"M80 0V700H348Q411 700 460.5 675.5Q510 651 539.0 606.0Q568 561 568 497V484Q568 421 538.5 375.5Q509 330 459.0 306.0Q409 282 348 282H164V0ZM164 358H339Q406 358 445.0 391.5Q484 425 484 486V496Q484 557 445.5 590.5Q407 624 339 624H164Z"],"Q":[669,60,609,"M334 -14Q209 -14 134.5 58.5Q60 131 60 270V430Q60 569 134.5 641.5Q209 714 334 714Q460 714 534.5 641.5Q609 569 609 430V270Q609 131 534.5 58.5Q460 -14 334 -14ZM334 61Q425 61 475.0 115.5Q525 170 525 267V433Q525 530 475.0 584.5Q425 639 334 639Q244 639 194.0 584.5Q144 530 144 433V267Q144 170 194.0 115.5Q244 61 334 61ZM375 -162Q338 -162 315.5 -139.5Q293 -117 293 -78V0H375V-63Q375 -93 403 -93H469V-162Z"],"R":[631,80,583,"M80 0V700H363Q428 700 477.5 677.5Q527 655 555.0 613.5Q583 572 583 514V503Q583 434 550.0 394.0Q517 354 472 340V326Q508 325 531.5 302.5Q555 280 555 235V0H472V225Q472 255 455.5 271.0Q439 287 406 287H164V0ZM164 363H355Q424 363 461.5 396.5Q499 430 499 490V497Q499 557 462.0 590.5Q425 624 355 624H164Z"],"S":[613,48,564,"M313 -14Q237 -14 177.0 13.0Q117 40 82.5 94.5Q48 149 48 231V252H131V231Q131 144 182.0 101.5Q233 59 313 59Q395 59 438.0 96.0Q481 133 481 189Q481 228 461.5 251.0Q442 274 407.0 288.5Q372 303 325 314L273 327Q212 343 165.0 366.0Q118 389 91.5 426.5Q65 464 65 523Q65 582 94.5 625.0Q124 668 177.5 691.0Q231 714 301 714Q372 714 428.5 689.5Q485 665 517.5 617.5Q550 570 550 498V456H467V498Q467 549 445.5 580.0Q424 611 386.5 626.0Q349 641 301 641Q232 641 190.0 610.5Q148 580 148 524Q148 487 166.0 464.0Q184 441 217.0 426.5Q250 412 296 401L348 388Q409 375 457.5 352.5Q506 330 535.0 291.5Q564 253 564 191Q564 129 533.0 83.0Q502 37 445.5 11.5Q389 -14 313 -14Z"],"T":[588,27,561,"M252 0V624H27V700H561V624H336V0Z"],"U":[666,75,592,"M333 -14Q255 -14 197.0 14.0Q139 42 107.0 97.5Q75 153 75 234V700H158V233Q158 147 204.0 104.0Q250 61 333 61Q416 61 462.0 104.0Q508 147 508 233V700H592V234Q592 153 560.0 97.5Q528 42 469.5 14.0Q411 -14 333 -14Z"],"V":[619,25,594,"M236 0 25 700H112L303 51H316L507 700H594L383 0Z"],"W":[875,37,838,"M151 0 37 700H121L220 54H234L363 700H513L641 54H655L754 700H838L724 0H574L445 650H431L302 0Z"],"X":[638,32,606,"M32 0 258 353 35 700H134L312 411H325L504 700H602L380 353L606 0H508L325 295H312L130 0Z"],"Y":[610,14,596,"M263 0V267L14 700H110L298 364H312L500 700H596L347 267V0Z"],"Z":[577,50,531,"M50 0V111L440 613V625H62V700H523V589L133 87V75H531V0Z"],"[":[335,83,316,"M161 -235Q126 -235 104.5 -212.5Q83 -190 83 -156V666Q83 700 104.5 722.5Q126 745 161 745H316V676H186Q159 676 159 646V-136Q159 -166 186 -166H316V-235Z"],"\\":[370,-3,371,"M291 -200 -3 700H77L371 -200Z"],"]":[335,19,252,"M19 -235V-166H149Q176 -166 176 -136V646Q176 676 149 676H19V745H175Q209 745 230.5 722.5Q252 700 252 666V-156Q252 -190 230.5 -212.5Q209 -235 175 -235Z"],"^":[620,74,546,"M74 424 248 700H372L546 424H452L316 646H304L169 424Z"],"_":[620,77,543,"M77 -122V-49H543V-122Z"],"`":[280,54,226,"M150 563 54 700H150L226 563Z"],"{":[432,39,413,"M257 -235Q224 -235 201.5 -212.5Q179 -190 179 -156V167Q179 217 125 217H39V293H125Q179 293 179 343V666Q179 700 201.5 722.5Q224 745 257 745H413V676H283Q256 676 256 646V342Q256 306 236.5 284.0Q217 262 182 262H175V248H182Q217 248 236.5 226.0Q256 204 256 168V-136Q256 -166 283 -166H413V-235Z"],"|":[240,80,159,"M80 -246V806H159V-246Z"],"}":[432,19,393,"M19 -235V-166H149Q176 -166 176 -136V168Q176 204 195.5 226.0Q215 248 250 248H257V262H250Q215 262 195.5 284.0Q176 306 176 342V646Q176 676 149 676H19V745H175Q208 745 230.0 722.5Q252 700 252 666V343Q252 293 306 293H393V217H306Q252 217 252 167V-156Q252 -190 230.0 -212.5Q208 -235 175 -235Z"],"~":[620,83,536,"M130 269 83 326 176 399Q194 414 213.0 425.0Q232 436 256 436Q285 436 302.0 421.0Q319 406 334 383Q345 366 352.5 357.0Q360 348 373 348Q384 348 392.0 352.5Q400 357 409 365L490 431L536 374L443 301Q426 287 407.0 275.5Q388 264 363 264Q334 264 317.5 279.0Q301 294 286 317Q275 335 268.0 343.5Q261 352 247 352Q236 352 228.5 347.5Q221 343 211 335Z"],"\u00a1":[253,58,194,"M86 -200V302H167V-200ZM126 503Q156 503 175.0 484.0Q194 465 194 435Q194 405 175.0 386.0Q156 367 126 367Q97 367 77.5 386.0Q58 405 58 435Q58 465 77.5 484.0Q97 503 126 503Z"],"\u00a2":[599,60,547,"M309 -14Q238 -14 181.5 16.5Q125 47 92.5 104.0Q60 161 60 239V250Q60 329 92.5 385.5Q125 442 181.5 472.5Q238 503 309 503Q379 503 428.5 477.0Q478 451 506.5 408.0Q535 365 543 316L466 300Q461 336 443.0 366.0Q425 396 392.0 414.0Q359 432 310 432Q261 432 222.5 410.0Q184 388 161.5 347.0Q139 306 139 249V240Q139 183 161.5 142.0Q184 101 222.5 79.0Q261 57 310 57Q383 57 421.5 95.0Q460 133 470 189L547 172Q537 124 507.5 81.0Q478 38 428.5 12.0Q379 -14 309 -14ZM274 -116V612H348V-116Z"],"\u00a3":[628,59,564,"M59 0V73H133V308H63V375H133V499Q133 604 190.5 659.0Q248 714 346 714Q445 714 502.0 659.0Q559 604 559 499V439H479V499Q479 565 444.5 603.0Q410 641 346 641Q283 641 248.5 603.0Q214 565 214 499V375H339V308H214V73H564V0Z"],"\u00a4":[620,51,570,"M103 91 51 143 110 202Q85 233 72.5 270.5Q60 308 60 350Q60 392 72.5 430.0Q85 468 110 498L51 558L103 610L162 550Q193 573 230.5 586.5Q268 600 310 600Q352 600 390.0 586.5Q428 573 458 550L518 610L570 558L510 498Q533 468 546.5 430.0Q560 392 560 350Q560 308 546.5 270.5Q533 233 510 202L570 143L518 91L458 150Q428 125 390.0 112.5Q352 100 310 100Q268 100 230.5 112.5Q193 125 162 150ZM310 171Q360 171 400.0 194.5Q440 218 463.5 258.0Q487 298 487 350Q487 403 463.5 443.0Q440 483 400.0 506.5Q360 530 310 530Q260 530 220.0 506.5Q180 483 156.5 442.5Q133 402 133 350Q133 298 156.5 257.5Q180 217 220.5 194.0Q261 171 310 171Z"],"\u00a5":[620,16,604,"M268 0V285L253 292L16 700H114L303 365H317L506 700H604L367 292L352 285V0ZM106 151V218H514V151ZM106 276V343H514V276Z"],"\u00a6":[240,80,159,"M80 366V806H159V366ZM80 -246V194H159V-246Z"],"\u00a7":[498,43,445,"M256 -14Q157 -14 100.0 39.5Q43 93 43 184V204H117V188Q117 126 152.5 90.0Q188 54 257 54Q311 54 340.0 80.5Q369 107 369 148Q369 191 340.0 211.5Q311 232 244 243Q153 259 109.5 294.5Q66 330 66 394Q66 418 72.5 438.0Q79 458 93 476Q66 511 66 560V565Q66 612 90.5 645.0Q115 678 155.5 696.0Q196 714 245 714Q331 714 385.0 672.0Q439 630 439 552V520H365V546Q365 579 349.0 601.0Q333 623 306.5 634.5Q280 646 247 646Q202 646 171.5 625.5Q141 605 141 564Q141 517 177.5 497.0Q214 477 274 464Q358 447 401.5 414.0Q445 381 445 320Q445 270 421 236Q432 218 438.0 198.5Q444 179 444 156V149Q444 77 396.5 31.5Q349 -14 256 -14ZM361 283Q365 290 367.5 297.5Q370 305 370 316Q370 351 340.0 369.5Q310 388 245 400Q218 405 194.0 413.0Q170 421 151 429Q141 415 141 394Q141 358 172.0 340.0Q203 322 271 310Q303 304 323.5 298.0Q344 292 361 283Z"],"\u00a8":[415,54,361,"M301 564Q276 564 259.0 580.5Q242 597 242 624Q242 651 259.0 667.0Q276 683 301 683Q328 683 344.5 667.0Q361 651 361 624Q361 597 344.5 580.5Q328 564 301 564ZM114 564Q88 564 71.0 580.5Q54 597 54 624Q54 651 71.0 667.0Q88 683 114 683Q140 683 157.0 667.0Q174 651 174 624Q174 597 157.0 580.5Q140 564 114 564Z"],"\u00a9":[704,60,644,"M346 -12Q260 -12 195.5 21.5Q131 55 95.5 123.0Q60 191 60 295V405Q60 509 95.5 577.0Q131 645 195.5 678.5Q260 712 346 712H359Q446 712 510.0 678.5Q574 645 609.0 577.0Q644 509 644 405V295Q644 191 609.0 123.0Q574 55 510.0 21.5Q446 -12 359 -12ZM348 53H358Q460 53 517.5 111.5Q575 170 575 295V405Q575 530 517.5 588.5Q460 647 358 647H348Q245 647 187.5 588.5Q130 530 130 405V295Q130 170 187.5 111.5Q245 53 348 53ZM358 133Q290 133 250.5 173.0Q211 213 211 291V407Q211 487 251.5 528.0Q292 569 356 569Q425 569 461.0 528.5Q497 488 497 424V405H428V430Q428 462 412.0 484.0Q396 506 357 506Q324 506 302.0 484.5Q280 463 280 422V276Q280 237 303.0 217.0Q326 197 357 197Q391 197 409.5 216.0Q428 235 428 275V296H497V277Q497 213 462.0 173.0Q427 133 358 133Z"],"\u00ab":[683,52,614,"M608 20 319 201V293L608 474H614V389L392 253V241L614 106V20ZM340 20 52 201V293L340 474H346V389L125 253V241L346 106V20Z"],"\u00ac":[620,101,519,"M448 215V314H101V386H519V215Z"],"\u00ad":[455,79,375,"M79 221V294H375V221Z"],"\u00ae":[531,56,476,"M266 298Q206 298 158.5 324.5Q111 351 83.5 398.0Q56 445 56 506Q56 567 83.5 614.0Q111 661 158.5 687.5Q206 714 266 714Q326 714 373.5 687.5Q421 661 448.5 614.0Q476 567 476 506Q476 445 448.5 398.0Q421 351 373.5 324.5Q326 298 266 298ZM266 337Q342 337 388.5 383.5Q435 430 435 506Q435 582 388.5 628.5Q342 675 266 675Q190 675 143.5 628.5Q97 582 97 506Q97 430 143.5 383.5Q190 337 266 337ZM194 397V619H279Q316 619 335.0 600.5Q354 582 354 558Q354 538 344.5 524.0Q335 510 314 502V494Q331 493 338.5 483.0Q346 473 346 459V397H307V458Q307 479 286 479H233V397ZM233 515H280Q297 515 306.0 525.5Q315 536 315 550Q315 564 306.0 574.0Q297 584 280 584H233Z"],"\u00af":[417,54,362,"M54 575V640H362V575Z"],"\u00b0":[381,36,345,"M191 408Q147 408 112.0 427.5Q77 447 56.5 482.0Q36 517 36 561Q36 606 56.5 640.5Q77 675 112.0 694.5Q147 714 191 714Q234 714 269.0 694.5Q304 675 324.5 640.5Q345 606 345 561Q345 517 324.5 482.0Q304 447 269.0 427.5Q234 408 191 408ZM191 474Q229 474 252.5 498.0Q276 522 276 561Q276 601 252.5 624.5Q229 648 191 648Q153 648 129.0 624.5Q105 601 105 561Q105 522 129.0 498.0Q153 474 191 474Z"],"\u00b1":[620,100,520,"M272 148V314H100V387H272V553H348V387H520V314H348V148ZM100 0V73H520V0Z"],"\u00b2":[366,27,335,"M27 350V381Q27 435 61.5 469.0Q96 503 166 519Q220 531 246.5 548.5Q273 566 273 596Q273 625 249.5 642.5Q226 660 187 660Q148 660 122.0 641.0Q96 622 93 581L30 585Q36 649 79.0 681.0Q122 713 187 713Q253 713 294.0 681.5Q335 650 335 596Q335 541 300.0 514.0Q265 487 202 473Q148 461 123.0 446.0Q98 431 94 403H333V350Z"],"\u00b3":[376,27,342,"M187 337Q123 337 77.0 369.0Q31 401 27 462L90 468Q93 430 121.0 410.0Q149 390 187 390Q228 390 253.5 409.0Q279 428 279 458Q279 491 255.0 506.0Q231 521 185 521H124V576L246 636V647H35V700H341V637L213 573V562Q274 560 308.0 535.0Q342 510 342 457Q342 421 322.0 394.0Q302 367 266.5 352.0Q231 337 187 337Z"],"\u00b4":[280,54,226,"M54 555 131 691H226L130 555Z"],"\u00b6":[577,27,497,"M261 0V305H246Q182 305 132.5 328.5Q83 352 55.0 395.0Q27 438 27 497V508Q27 568 55.5 611.0Q84 654 134.0 677.0Q184 700 248 700H497V0H423V631H335V0ZM245 373H261V631H245Q175 631 138.0 596.0Q101 561 101 506V500Q101 445 138.0 409.0Q175 373 245 373Z"],"\u00b7":[187,25,161,"M93 219Q64 219 44.5 238.0Q25 257 25 287Q25 317 44.5 336.0Q64 355 93 355Q123 355 142.0 336.0Q161 317 161 287Q161 257 142.0 238.0Q123 219 93 219Z"],"\u00b8":[323,54,269,"M159 -205Q129 -205 102.0 -197.0Q75 -189 54 -176L78 -126Q95 -136 114.5 -143.0Q134 -150 158 -150Q178 -150 192.0 -142.0Q206 -134 206 -116Q206 -100 193.5 -92.0Q181 -84 157 -84H120L130 21H188L182 -45Q221 -45 245.0 -65.0Q269 -85 269 -123Q269 -151 254.0 -169.5Q239 -188 214.0 -196.5Q189 -205 159 -205Z"],"\u00b9":[251,19,202,"M140 350V633H127L83 544H19L99 700H202V350Z"],"\u00bb":[683,69,631,"M337 20V106L558 241V253L337 389V474H343L631 293V201L343 20ZM69 20V106L291 241V253L69 389V474H75L364 293V201L75 20Z"],"\u00bc":[815,19,798,"M140 350V633H127L83 544H19L99 700H202V350ZM115 -11 68 27 624 711 671 673ZM658 0V83H443V147L613 350H721V136H797V83H721V0ZM516 136H658V301H646L516 147Z"],"\u00bd":[823,19,792,"M140 350V633H127L83 544H19L99 700H202V350ZM115 -11 68 27 624 711 671 673ZM484 0V31Q484 85 518.5 119.0Q553 153 623 169Q677 181 703.5 198.5Q730 216 730 246Q730 275 706.5 292.5Q683 310 644 310Q605 310 579.0 291.0Q553 272 550 231L487 235Q493 299 536.0 331.0Q579 363 644 363Q710 363 751.0 331.5Q792 300 792 246Q792 191 757.0 164.0Q722 137 659 123Q605 111 580.0 96.0Q555 81 551 53H790V0Z"],"\u00be":[895,27,877,"M187 337Q123 337 77.0 369.0Q31 401 27 462L90 468Q93 430 121.0 410.0Q149 390 187 390Q228 390 253.5 409.0Q279 428 279 458Q279 491 255.0 506.0Q231 521 185 521H124V576L246 636V647H35V700H341V637L213 573V562Q274 560 308.0 535.0Q342 510 342 457Q342 421 322.0 394.0Q302 367 266.5 352.0Q231 337 187 337ZM195 -11 148 27 704 711 751 673ZM738 0V83H523V147L693 350H801V136H877V83H801V0ZM596 136H738V301H726L596 147Z"],"\u00bf":[580,46,538,"M287 -215Q216 -215 161.5 -189.5Q107 -164 76.5 -119.0Q46 -74 46 -17Q46 39 67.5 76.5Q89 114 123.5 139.0Q158 164 198 182L226 194Q245 202 252.5 215.0Q260 228 260 252V302H343V251Q343 205 326.5 178.5Q310 152 266 133L238 120Q187 98 157.5 68.5Q128 39 128 -17Q128 -57 149.0 -86.0Q170 -115 206.5 -130.0Q243 -145 287 -145Q333 -145 371.0 -129.5Q409 -114 432.5 -82.0Q456 -50 456 -3V33H538V-3Q538 -70 505.0 -118.0Q472 -166 415.5 -190.5Q359 -215 287 -215ZM300 503Q329 503 348.5 484.0Q368 465 368 435Q368 405 348.5 386.0Q329 367 300 367Q270 367 251.0 386.0Q232 405 232 435Q232 465 251.0 484.0Q270 503 300 503Z"],"\u00c0":[630,25,605,"M25 0 241 700H389L605 0H518L464 177H166L112 0ZM187 253H442L322 649H308ZM295 761 206 882H304L371 761Z"],"\u00c1":[630,25,605,"M25 0 241 700H389L605 0H518L464 177H166L112 0ZM187 253H442L322 649H308ZM259 758 326 879H424L336 758Z"],"\u00c2":[630,25,605,"M25 0 241 700H389L605 0H518L464 177H166L112 0ZM187 253H442L322 649H308ZM140 758 267 879H362L489 758H392L321 831H308L237 758Z"],"\u00c3":[630,25,605,"M25 0 241 700H389L605 0H518L464 177H166L112 0ZM187 253H442L322 649H308ZM196 758 149 790 181 840Q194 859 211.0 871.5Q228 884 254 884Q277 884 294.5 874.0Q312 864 331 844Q344 831 353.0 823.5Q362 816 374 816Q386 816 393.5 823.0Q401 830 408 840L434 881L481 849L449 799Q437 781 420.0 768.0Q403 755 377 755Q353 755 336.0 765.0Q319 775 300 795Q287 808 278.0 815.0Q269 822 257 822Q245 822 237.0 815.0Q229 808 222 798Z"],"\u00c4":[630,25,605,"M25 0 241 700H389L605 0H518L464 177H166L112 0ZM187 253H442L322 649H308ZM414 760Q388 760 371.0 776.5Q354 793 354 819Q354 846 371.0 862.0Q388 878 414 878Q440 878 456.5 862.0Q473 846 473 819Q473 793 456.5 776.5Q440 760 414 760ZM216 760Q190 760 173.0 776.5Q156 793 156 819Q156 846 173.0 862.0Q190 878 216 878Q242 878 259.0 862.0Q276 846 276 819Q276 793 259.0 776.5Q242 760 216 760Z"],"\u00c5":[630,25,605,"M25 0 241 700H389L605 0H518L464 177H166L112 0ZM187 253H442L322 649H308ZM315 748Q274 748 245.0 774.5Q216 801 216 844Q216 886 245.0 912.5Q274 939 314 939Q356 939 385.0 912.5Q414 886 414 844Q414 801 385.0 774.5Q356 748 315 748ZM315 801Q335 801 346.5 813.0Q358 825 358 844Q358 862 346.5 874.5Q335 887 315 887Q295 887 283.5 874.5Q272 862 272 844Q272 825 283.5 813.0Q295 801 315 801Z"],"\u00c6":[831,25,783,"M388 0V700H779V624H472V390H751V314H472V76H783V0ZM25 0 310 700H388V653H375L214 253H388V177H185L114 0Z"],"\u00c7":[642,60,590,"M333 -14Q208 -14 134.0 58.5Q60 131 60 270V430Q60 569 134.0 641.5Q208 714 333 714Q457 714 523.5 645.0Q590 576 590 456V451H507V459Q507 538 464.5 588.5Q422 639 333 639Q244 639 194.0 584.5Q144 530 144 432V268Q144 170 194.0 115.5Q244 61 333 61Q422 61 464.5 111.5Q507 162 507 241V257H590V244Q590 124 523.5 55.0Q457 -14 333 -14ZM334 -205Q304 -205 277.0 -197.0Q250 -189 229 -176L253 -126Q270 -136 289.5 -143.0Q309 -150 333 -150Q353 -150 367.0 -142.0Q381 -134 381 -116Q381 -100 368.5 -92.0Q356 -84 332 -84H295L305 21H363L357 -45Q396 -45 420.0 -65.0Q444 -85 444 -123Q444 -151 429.0 -169.5Q414 -188 389.0 -196.5Q364 -205 334 -205Z"],"\u00c8":[563,80,516,"M80 0V700H511V624H164V390H483V314H164V76H516V0ZM282 761 193 882H291L358 761Z"],"\u00c9":[563,80,516,"M80 0V700H511V624H164V390H483V314H164V76H516V0ZM245 758 312 879H410L322 758Z"],"\u00ca":[563,80,516,"M80 0V700H511V624H164V390H483V314H164V76H516V0ZM127 758 254 879H349L476 758H379L308 831H295L224 758Z"],"\u00cb":[563,80,516,"M80 0V700H511V624H164V390H483V314H164V76H516V0ZM401 760Q375 760 358.0 776.5Q341 793 341 819Q341 846 358.0 862.0Q375 878 401 878Q427 878 443.5 862.0Q460 846 460 819Q460 793 443.5 776.5Q427 760 401 760ZM203 760Q177 760 160.0 776.5Q143 793 143 819Q143 846 160.0 862.0Q177 878 203 878Q229 878 246.0 862.0Q263 846 263 819Q263 793 246.0 776.5Q229 760 203 760Z"],"\u00cc":[244,13,178,"M80 0V700H164V0ZM102 761 13 882H111L178 761Z"],"\u00cd":[244,66,231,"M80 0V700H164V0ZM66 758 133 879H231L143 758Z"],"\u00ce":[244,-52,296,"M80 0V700H164V0ZM-52 758 75 879H170L297 758H200L129 831H116L45 758Z"],"\u00cf":[244,-37,281,"M80 0V700H164V0ZM221 760Q195 760 178.0 776.5Q161 793 161 819Q161 846 178.0 862.0Q195 878 221 878Q247 878 263.5 862.0Q280 846 280 819Q280 793 263.5 776.5Q247 760 221 760ZM23 760Q-3 760 -20.0 776.5Q-37 793 -37 819Q-37 846 -20.0 862.0Q-3 878 23 878Q49 878 66.0 862.0Q83 846 83 819Q83 793 66.0 776.5Q49 760 23 760Z"],"\u00d0":[663,47,609,"M47 0V75H145V625H47V700H320Q458 700 533.5 630.0Q609 560 609 415V285Q609 139 533.5 69.5Q458 0 320 0ZM229 76H320Q422 76 474.0 126.0Q526 176 526 281V418Q526 525 474.0 574.0Q422 623 320 623H229ZM47 316V378H350V316Z"],"\u00d1":[664,80,583,"M80 0V700H243L487 53H500V700H583V0H420L177 648H163V0ZM215 758 168 790 200 840Q213 859 230.0 871.5Q247 884 273 884Q296 884 313.5 874.0Q331 864 350 844Q363 831 372.0 823.5Q381 816 393 816Q405 816 412.5 823.0Q420 830 427 840L453 881L500 849L468 799Q456 781 439.0 768.0Q422 755 396 755Q372 755 355.0 765.0Q338 775 319 795Q306 808 297.0 815.0Q288 822 276 822Q264 822 256.0 815.0Q248 808 241 798Z"],"\u00d2":[669,60,609,"M334 -14Q209 -14 134.5 58.5Q60 131 60 270V430Q60 569 134.5 641.5Q209 714 334 714Q460 714 534.5 641.5Q609 569 609 430V270Q609 131 534.5 58.5Q460 -14 334 -14ZM334 61Q425 61 475.0 115.5Q525 170 525 267V433Q525 530 475.0 584.5Q425 639 334 639Q244 639 194.0 584.5Q144 530 144 433V267Q144 170 194.0 115.5Q244 61 334 61ZM314 761 225 882H323L390 761Z"],"\u00d3":[669,60,609,"M334 -14Q209 -14 134.5 58.5Q60 131 60 270V430Q60 569 134.5 641.5Q209 714 334 714Q460 714 534.5 641.5Q609 569 609 430V270Q609 131 534.5 58.5Q460 -14 334 -14ZM334 61Q425 61 475.0 115.5Q525 170 525 267V433Q525 530 475.0 584.5Q425 639 334 639Q244 639 194.0 584.5Q144 530 144 433V267Q144 170 194.0 115.5Q244 61 334 61ZM278 758 345 879H443L355 758Z"],"\u00d4":[669,60,609,"M334 -14Q209 -14 134.5 58.5Q60 131 60 270V430Q60 569 134.5 641.5Q209 714 334 714Q460 714 534.5 641.5Q609 569 609 430V270Q609 131 534.5 58.5Q460 -14 334 -14ZM334 61Q425 61 475.0 115.5Q525 170 525 267V433Q525 530 475.0 584.5Q425 639 334 639Q244 639 194.0 584.5Q144 530 144 433V267Q144 170 194.0 115.5Q244 61 334 61ZM160 758 287 879H382L509 758H412L341 831H328L257 758Z"],"\u00d5":[669,60,609,"M334 -14Q209 -14 134.5 58.5Q60 131 60 270V430Q60 569 134.5 641.5Q209 714 334 714Q460 714 534.5 641.5Q609 569 609 430V270Q609 131 534.5 58.5Q460 -14 334 -14ZM334 61Q425 61 475.0 115.5Q525 170 525 267V433Q525 530 475.0 584.5Q425 639 334 639Q244 639 194.0 584.5Q144 530 144 433V267Q144 170 194.0 115.5Q244 61 334 61ZM215 758 168 790 200 840Q213 859 230.0 871.5Q247 884 273 884Q296 884 313.5 874.0Q331 864 350 844Q363 831 372.0 823.5Q381 816 393 816Q405 816 412.5 823.0Q420 830 427 840L453 881L500 849L468 799Q456 781 439.0 768.0Q422 755 396 755Q372 755 355.0 765.0Q338 775 319 795Q306 808 297.0 815.0Q288 822 276 822Q264 822 256.0 815.0Q248 808 241 798Z"],"\u00d6":[669,60,609,"M334 -14Q209 -14 134.5 58.5Q60 131 60 270V430Q60 569 134.5 641.5Q209 714 334 714Q460 714 534.5 641.5Q609 569 609 430V270Q609 131 534.5 58.5Q460 -14 334 -14ZM334 61Q425 61 475.0 115.5Q525 170 525 267V433Q525 530 475.0 584.5Q425 639 334 639Q244 639 194.0 584.5Q144 530 144 433V267Q144 170 194.0 115.5Q244 61 334 61ZM434 760Q408 760 391.0 776.5Q374 793 374 819Q374 846 391.0 862.0Q408 878 434 878Q460 878 476.5 862.0Q493 846 493 819Q493 793 476.5 776.5Q460 760 434 760ZM236 760Q210 760 193.0 776.5Q176 793 176 819Q176 846 193.0 862.0Q210 878 236 878Q262 878 279.0 862.0Q296 846 296 819Q296 793 279.0 776.5Q262 760 236 760Z"],"\u00d7":[620,112,508,"M164 151 112 203 259 350 112 497 164 549 310 402 456 549 508 497 361 350 508 203 456 151 310 299Z"],"\u00d8":[669,60,609,"M334 -14Q209 -14 134.5 58.5Q60 131 60 270V430Q60 569 134.5 641.5Q209 714 334 714Q460 714 534.5 641.5Q609 569 609 430V270Q609 131 534.5 58.5Q460 -14 334 -14ZM334 61Q425 61 475.0 115.5Q525 170 525 267V433Q525 530 475.0 584.5Q425 639 334 639Q244 639 194.0 584.5Q144 530 144 433V267Q144 170 194.0 115.5Q244 61 334 61ZM198 -87 140 -64 472 775 529 752Z"],"\u00d9":[666,75,592,"M333 -14Q255 -14 197.0 14.0Q139 42 107.0 97.5Q75 153 75 234V700H158V233Q158 147 204.0 104.0Q250 61 333 61Q416 61 462.0 104.0Q508 147 508 233V700H592V234Q592 153 560.0 97.5Q528 42 469.5 14.0Q411 -14 333 -14ZM313 761 224 882H322L389 761Z"],"\u00da":[666,75,592,"M333 -14Q255 -14 197.0 14.0Q139 42 107.0 97.5Q75 153 75 234V700H158V233Q158 147 204.0 104.0Q250 61 333 61Q416 61 462.0 104.0Q508 147 508 233V700H592V234Q592 153 560.0 97.5Q528 42 469.5 14.0Q411 -14 333 -14ZM277 758 344 879H442L354 758Z"],"\u00db":[666,75,592,"M333 -14Q255 -14 197.0 14.0Q139 42 107.0 97.5Q75 153 75 234V700H158V233Q158 147 204.0 104.0Q250 61 333 61Q416 61 462.0 104.0Q508 147 508 233V700H592V234Q592 153 560.0 97.5Q528 42 469.5 14.0Q411 -14 333 -14ZM159 758 286 879H381L508 758H411L340 831H327L256 758Z"],"\u00dc":[666,75,592,"M333 -14Q255 -14 197.0 14.0Q139 42 107.0 97.5Q75 153 75 234V700H158V233Q158 147 204.0 104.0Q250 61 333 61Q416 61 462.0 104.0Q508 147 508 233V700H592V234Q592 153 560.0 97.5Q528 42 469.5 14.0Q411 -14 333 -14ZM432 760Q406 760 389.0 776.5Q372 793 372 819Q372 846 389.0 862.0Q406 878 432 878Q458 878 474.5 862.0Q491 846 491 819Q491 793 474.5 776.5Q458 760 432 760ZM234 760Q208 760 191.0 776.5Q174 793 174 819Q174 846 191.0 862.0Q208 878 234 878Q260 878 277.0 862.0Q294 846 294 819Q294 793 277.0 776.5Q260 760 234 760Z"],"\u00dd":[610,14,596,"M263 0V267L14 700H110L298 364H312L500 700H596L347 267V0ZM249 758 316 879H414L326 758Z"],"\u00de":[601,80,568,"M164 152V228H339Q406 228 445.0 262.0Q484 296 484 356V366Q484 427 445.5 460.5Q407 494 339 494H164V570H348Q411 570 460.5 545.5Q510 521 539.0 476.0Q568 431 568 367V355Q568 292 538.5 246.0Q509 200 459.0 176.0Q409 152 348 152ZM80 0V700H164V0Z"],"\u00f7":[620,100,520,"M100 314V386H520V314ZM310 120Q282 120 263.5 138.5Q245 157 245 185Q245 213 263.5 232.0Q282 251 310 251Q338 251 356.5 232.0Q375 213 375 185Q375 157 356.5 138.5Q338 120 310 120ZM310 449Q282 449 263.5 468.0Q245 487 245 515Q245 543 263.5 561.5Q282 580 310 580Q338 580 356.5 561.5Q375 543 375 515Q375 487 356.5 468.0Q338 449 310 449Z"]}]
+GLYPHS
+    ,true,512,JSON_THROW_ON_ERROR);
+    $font=$outlines[(int)$small];
+    $x=$small?94:92;$y=$small?67.75:43.44;
+    $height=$small?13:29;$width=$small?290:329;
+    $face=$prefix.($small?'ott-face':'metal-face');
+    $tracking=$small?420:96;
+    $natural=$small?.02656:.04087;
+    $cursor=0;$right=0;$paths='';
+    foreach(preg_split('//u',$line,-1,PREG_SPLIT_NO_EMPTY) as $i=>$char){
+        if(!isset($font[$char])){
+            // Use system glyphs for scripts outside the bundled alphabet.
+            $count=preg_match_all('/\X/u',$line);
+            $length=min($width,max(16,$count*($small?24:30)));
+            echo '<text x="'.$x.'" y="'.$y.'" font-family="Arial,sans-serif" font-size="'.($small?17:37).'" font-weight="'.($small?400:700).'" textLength="'.$length.'" lengthAdjust="spacingAndGlyphs" fill="url(#'.$prefix.'fallback)">'.gv_e($line).'</text>';
+            return $x+$length;
+        }
+        [$advance,$left,$end,$path]=$font[$char];
+        if(!$i)$cursor=-$left;
+        if($path!=='')$paths.='<path transform="translate('.$cursor.' 0)" d="'.$path.'"/>';
+        $right=$cursor+$end;
+        $cursor+=$advance+$tracking;
+    }
+    $sx=min($natural,$width/max(1,$right));
+    $sy=$height/728;
+    $shape='<g transform="translate('.$x.' '.$y.') scale('.round($sx,7).' -'.round($sy,7).')">'.$paths.'</g>';
+    if(!$small)echo '<g fill="#191a2b" stroke="#101121" stroke-width="33" transform="translate(0 1.6)">'.$shape.'</g>';
+    echo '<g fill="url(#'.$face.')"'.($small?'':' stroke="url(#'.$prefix.'metal-edge)" stroke-width="9" stroke-linejoin="round"').'>'.$shape.'</g>';
+    return $x+$right*$sx;
+}
+function gv_brand_logo(string $site,bool $player): void {
+    $class=$player?'gc-premium-lockup':'gc-header-lockup';
+    $prefix=$player?'gc-':'gc-header-';
+    $words=preg_split('/\s+/u',trim($site),-1,PREG_SPLIT_NO_EMPTY);
+    $bottom=count($words)>1?array_pop($words):'OTT';
+    $top=implode(' ',$words);
+    $upper=static fn($v)=>function_exists('mb_strtoupper')?mb_strtoupper($v,'UTF-8'):strtoupper($v);
+?>
+<svg xmlns="http://www.w3.org/2000/svg" class="<?=$class?>" viewBox="0 0 430 82" role="img" aria-label="<?=gv_e($site)?>" preserveAspectRatio="xMinYMid meet">
+<title><?=gv_e($site)?></title>
+<defs>
+<linearGradient id="<?=$prefix?>fallback" x2="0" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#acaec2"/></linearGradient>
+ <linearGradient id="<?=$prefix?>metal-face" x1="0" y1="714" x2="0" y2="-14" gradientUnits="userSpaceOnUse">
+  <stop offset="0" stop-color="#fff"/><stop offset=".29" stop-color="#f3f4fb"/><stop offset=".49" stop-color="#c0c4d6"/><stop offset=".53" stop-color="#e1e3ee"/><stop offset="1" stop-color="#a7aaba"/>
+ </linearGradient>
+ <linearGradient id="<?=$prefix?>metal-edge" x1="0" y1="739" x2="0" y2="-39" gradientUnits="userSpaceOnUse">
+  <stop stop-color="#fff"/><stop offset=".5" stop-color="#dee3f0"/><stop offset="1" stop-color="#79788f"/>
+ </linearGradient>
+ <linearGradient id="<?=$prefix?>purple-left" x1="8" y1="8" x2="26" y2="77" gradientUnits="userSpaceOnUse">
+  <stop stop-color="#f4d9ff"/><stop offset=".25" stop-color="#c98aff"/><stop offset=".63" stop-color="#8f3cfa"/><stop offset="1" stop-color="#6f2bdf"/>
+ </linearGradient>
+ <linearGradient id="<?=$prefix?>purple-top" x1="12" y1="6" x2="75" y2="42" gradientUnits="userSpaceOnUse">
+  <stop stop-color="#f3d6ff"/><stop offset=".35" stop-color="#bb69ff"/><stop offset="1" stop-color="#7633d5"/>
+ </linearGradient>
+ <linearGradient id="<?=$prefix?>purple-bottom" x1="75" y1="41" x2="13" y2="74" gradientUnits="userSpaceOnUse">
+  <stop stop-color="#b765ff"/><stop offset=".44" stop-color="#8a36ed"/><stop offset="1" stop-color="#3d1b82"/>
+ </linearGradient>
+ <linearGradient id="<?=$prefix?>purple-rim" x1="12" y1="7" x2="68" y2="58" gradientUnits="userSpaceOnUse">
+  <stop stop-color="#f5ddff"/><stop offset=".42" stop-color="#bb72ff"/><stop offset="1" stop-color="#6d31cd"/>
+ </linearGradient>
+ <linearGradient id="<?=$prefix?>ott-face" x1="0" y1="714" x2="0" y2="-14" gradientUnits="userSpaceOnUse"><stop stop-color="#f0eaff"/><stop offset="1" stop-color="#b7abc9"/></linearGradient>
+ <linearGradient id="<?=$prefix?>brand-rule"><stop stop-color="#a959f3" stop-opacity=".75"/><stop offset=".62" stop-color="#cda6f3" stop-opacity=".3"/><stop offset="1" stop-color="#cda6f3" stop-opacity="0"/></linearGradient>
+</defs>
+<!-- Three independently shaded faces form a continuous faceted play emblem. -->
+<path d="M11 10 76 44 11 80Z M25 29V58L52 44Z" fill="#190b39" fill-rule="evenodd" transform="translate(1 1)"/>
+<path d="M11 5 23 23 23 55 11 75Z" fill="url(#<?=$prefix?>purple-left)"/>
+<path d="M11 5 78 41 55 41 23 23Z" fill="url(#<?=$prefix?>purple-top)"/>
+<path d="M78 41 11 75 23 55 55 41Z" fill="url(#<?=$prefix?>purple-bottom)"/>
+<path d="M11 5 78 41 11 75Z M23 23V55L55 41Z" fill="none" stroke="url(#<?=$prefix?>purple-rim)" stroke-width="1.2" stroke-linejoin="round"/>
+<path d="M13 8 74 41M13 72V9M25 26 54 41" fill="none" stroke="#f5ddff" stroke-opacity=".47" stroke-width=".8" stroke-linecap="round"/>
+<?php gv_brand_line($upper($top),false,$prefix);
+$rule=round(gv_brand_line($upper($bottom),true,$prefix)+16,2); ?>
+<path d="M<?=$rule?> 62H419" fill="none" stroke="url(#<?=$prefix?>brand-rule)" stroke-width="1.4"/>
+</svg>
+<?php
 }
 
 // App startup.
@@ -2108,7 +2474,6 @@ if(($_SERVER['REQUEST_METHOD']??'GET')==='POST'){
             $branding=gv_scalar($_POST['site_name']??'',80);if($branding==='')throw new GvError('Enter a site name.');
             $language=gv_scalar($_POST['language']??'',12);if(!preg_match('/^[a-z]{2,3}(?:-[A-Z]{2})?$/D',$language))throw new GvError('Use a TMDB language such as en-US.');
             $quality=gv_scalar($_POST['quality']??'',5);if(!in_array($quality,['auto','720','1080','2160'],true))throw new GvError('Invalid quality preference.');
-            if(($_POST['distribution_rights']??'')!=='1')throw new GvError('Confirm that your sources authorize playback for public viewers.');
             $token=gv_scalar($_POST['tmdb_key']??'',2048);
             if($token===''&&($_POST['tmdb_key']??'')!=='')throw new GvError('Invalid TMDB credential input.');
             if($token!==''){
@@ -2129,7 +2494,6 @@ if(($_SERVER['REQUEST_METHOD']??'GET')==='POST'){
                 $s=$db->prepare('SELECT * FROM addons WHERE id=?');$s->execute([$id]);$existing=$s->fetch();
                 if(!$existing)throw new GvError('Add-on no longer exists.');
             }
-            if(($_POST['rights']??'')!=='1')throw new GvError('Confirm that the add-on is authorized for use in this player.');
             $manifest=gv_scalar($_POST['manifest']??'',null);
             if($manifest===''&&($_POST['manifest']??'')!=='')throw new GvError('Invalid manifest URL input.');
             if($manifest===''&&!$existing)throw new GvError('Enter an add-on manifest URL.');
@@ -2139,7 +2503,7 @@ if(($_SERVER['REQUEST_METHOD']??'GET')==='POST'){
                 $manifest=gv_manifest_url($manifest);
                 $data=gv_http_json($manifest,[],30,null);
                 $types=gv_manifest_types($data);
-                $enc=gv_seal($manifest,$key);$defaultName=gv_text($data['name']??'Authorized add-on',120);
+                $enc=gv_seal($manifest,$key);$defaultName=gv_text($data['name']??'Stremio add-on',120);
             }else{
                 $types=json_decode($existing['types'],true);$enc=$existing['manifest_enc'];$defaultName=$existing['name'];
             }
@@ -2180,16 +2544,28 @@ if(!$installed&&!defined('GV_ADMIN_ENTRY')){
     echo '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Setup pending</title><h1>Site setup pending</h1><p>The administrator has not completed setup yet.</p></html>';
     exit;
 }
+if($installed&&!defined('GV_ADMIN_ENTRY')&&($_GET['view']??'')==='captions'){
+    if(session_status()===PHP_SESSION_ACTIVE)session_write_close();
+    header('Cache-Control: private, no-store');header('X-Content-Type-Options: nosniff');
+    try{
+        gv_rate($db,'captions',90,60);
+        [$mime,$body]=gv_caption_request($db,$key,gv_scalar($_GET['ticket']??'',7600));
+        header('Content-Type: '.$mime.'; charset=utf-8');echo $body;
+    }catch(Throwable $ignored){http_response_code(404);}
+    exit;
+}
 if($installed&&!defined('GV_ADMIN_ENTRY')&&($_GET['view']??'')==='addon_feed'){
     if(session_status()===PHP_SESSION_ACTIVE)session_write_close();
     header('Content-Type: application/json; charset=utf-8');
     try{
-        gv_rate($db,'addon-feed',120,60);
+        gv_rate($db,'addon-feed',240,60);
         $aid=gv_int($_GET['addon']??0,1,2147483647,0);
         $ck=gv_scalar($_GET['catalog']??'',32);
         $selected=gv_catalog_selected(gv_catalog_groups($db,$key,false),$aid,$ck);
         if(!$selected)throw new GvError('Catalog unavailable.');
-        [$a,$c]=$selected;[$filters,$missing]=gv_catalog_extras($c,[],0);
+        [$a,$c]=$selected;
+        $term=gv_scalar($_GET['addon_q']??'',140);
+        [$filters,$missing]=gv_catalog_extras($c,$term!==''?['search'=>$term]:[],0);
         if($missing){echo json_encode(['required'=>true]);exit;}
         $result=gv_catalog_items($db,$key,$a,$c,$filters);
         $tiles=[];foreach(array_slice($result['tiles'],0,24) as $t){
@@ -2290,10 +2666,11 @@ if(!preg_match('/^[A-Za-z0-9_-]{0,20}$/D',$catalogKind))$catalogKind='';
 $addonQuery=gv_scalar($_GET['addon_q']??'',140);$addonResults=[];$addonErrors=[];
 $catalogSearch=gv_scalar($_GET['catalog_search']??'',140);
 $nativeType=gv_scalar($_GET['native_type']??($_GET['type']??''),64);
-if(!isset($_GET['native_type'])&&$nativeType==='tv')$nativeType='series';
+
 $nativeMetaId=gv_scalar($_GET['meta']??'',512);
 $nativeVideo=gv_scalar($_GET['video']??'',512);
 $nativeRoute=$catalogAddonId>0&&in_array($view,['addon_title','watch'],true);
+$liveChannel=$nativeRoute&&gv_live_type($nativeType);
 $nativeExtra=is_array($_GET['extra']??null)?$_GET['extra']:[];unset($nativeExtra['skip']);
 $nativeTarget=gv_native_target($catalogAddonId,$nativeType,$nativeMetaId,$catalogKey,$nativeExtra);
 $nativeBack=['view'=>'catalogs','addon'=>$catalogAddonId];$nativeRecommendations=[];$nativeCachedPoster='';
@@ -2302,15 +2679,36 @@ if($nativeRoute){
     try{
         gv_rate($db,'browse',120,60);
         if(!preg_match('/^[A-Za-z0-9_-]{1,64}$/D',$nativeType)||$nativeMetaId===''||in_array($nativeMetaId,['.','..'],true))throw new GvError('Invalid add-on content identifier.');
+        if(gv_collection_card($nativeMetaId)){
+            if(!$catalogKey||$sourceRequest)throw new GvError('Open this list from its catalog.');
+            header('Location: '.gv_url($nativeTarget));exit;
+        }
+        $discovery=in_array($nativeType,['movie','series'],true)&&gv_catalog_only(gv_catalog_profile($db,$catalogAddonId));
+        if($discovery&&$view==='addon_title'&&$configured){
+            [$canonical,$resolved]=gv_catalog_identity($db,$key,$nativeType,$nativeMetaId);
+            if($resolved){header('Location: '.gv_url(['view'=>'title','type'=>$canonical,'id'=>$resolved]));exit;}
+        }
         $meta=gv_native_meta($db,$key,$catalogAddonId,$nativeType,$nativeMetaId,$watchShell);
+        if($discovery&&$view==='addon_title'&&$configured&&!empty($meta)&&!preg_match('/^tt[0-9]{5,15}$/D',$nativeMetaId)){
+            [$canonical,$resolved]=gv_catalog_identity($db,$key,$nativeType,$nativeMetaId,$meta);
+            if($resolved){header('Location: '.gv_url(['view'=>'title','type'=>$canonical,'id'=>$resolved]));exit;}
+        }
         if($watchShell&&!$meta)$metadataPending=true;
         $details=['title'=>gv_text($meta['name']??$meta['title']??$nativeMetaId,220),'overview'=>gv_text($meta['description']??'',1200)];
         foreach(is_array($meta['videos']??null)?$meta['videos']:[] as $video){
             if(!is_array($video)||!empty($video['adult'])||!empty($video['isAdult']))continue;
             $vid=gv_scalar($video['id']??'',512);if($vid===''||in_array($vid,['.','..'],true))continue;
+            if($discovery&&$nativeType==='series'&&isset($video['season'],$video['episode'])){
+                $sn=gv_int($video['season'],0,999,-1);$en=gv_int($video['episode'],1,9999,0);
+                if($sn<0||!$en)continue;
+                $vid=$nativeMetaId.':'.$sn.':'.$en;
+                $nativeVideos[$vid]=sprintf('S%02dE%02d · ',$sn,$en).gv_text($video['title']??$video['name']??$vid,220);
+                continue;
+            }
             $nativeVideos[$vid]=gv_text($video['title']??$video['name']??$vid,220);
         }
-        if($view==='addon_title'&&count($nativeVideos)<=1){header('Location: '.gv_url(array_replace($nativeTarget,['view'=>'watch'])));exit;}
+        if($discovery&&$nativeType==='series'&&!$nativeVideos&&!$watchShell)throw new GvError('No episodes available for this series.');
+        if($view==='addon_title'&&count($nativeVideos)<=1&&!($discovery&&$nativeType==='series')){header('Location: '.gv_url(array_replace($nativeTarget,['view'=>'watch'],$nativeVideos?['video'=>(string)array_key_first($nativeVideos)]:[])));exit;}
         if((!$playerOnly||gv_title($details)===$nativeMetaId||gv_title($details)==='')&&$catalogKey!==''){
             try{
                 $group=gv_catalog_selected(gv_catalog_groups($db,$key,false),$catalogAddonId,$catalogKey);
@@ -2343,15 +2741,6 @@ if(!$nativeRoute&&in_array($view,['catalogs','addon_catalog','addon_title'],true
         if($view==='catalogs'&&$catalogAddonId){
             if(!isset($catalogGroups[$catalogAddonId]))throw new GvError('Add-on unavailable.');
             $catalogGroups=[$catalogAddonId=>$catalogGroups[$catalogAddonId]];
-            if($addonQuery!==''){
-                $group=$catalogGroups[$catalogAddonId];
-                foreach(array_slice($group['info']['catalogs']??[],0,12) as $cat){
-                    if(!in_array('search',array_column($cat['extras'],'name'),true))continue;
-                    [$filters,$missing]=gv_catalog_extras($cat,['search'=>$addonQuery],0);
-                    if($missing)continue;
-                    try{$result=gv_catalog_items($db,$key,$group['addon'],$cat,$filters);$addonResults[]=[$cat,$result['tiles']];}catch(Throwable $e){gv_catalog_diagnostic($db,$e,(int)$catalogAddonId,(string)($cat['key']??''));$addonErrors[]=$cat['name'];}
-                }
-            }
         }
         if($view==='addon_catalog'){
             $selectedCatalog=gv_catalog_selected($catalogGroups,$catalogAddonId,$catalogKey);
@@ -2361,7 +2750,11 @@ if(!$nativeRoute&&in_array($view,['catalogs','addon_catalog','addon_title'],true
             [$catalogFilter,$catalogMissing,$catalogCanSkip]=gv_catalog_extras($descriptor,$requested,$catalogSkip);
             if(!$catalogMissing){
                 $result=gv_catalog_items($db,$key,$catalogAddon,$descriptor,$catalogFilter);
-                $catalogTiles=$result['tiles'];$catalogCount=(int)$result['count'];
+                $catalogCount=(int)$result['count'];
+                foreach($result['tiles'] as $tile){
+                    if(gv_collection_card($tile['id'])){$selectedCatalog[1]['name']=$tile['title'];continue;}
+                    $catalogTiles[]=$tile;
+                }
             }
         }
     }catch(Throwable $e){
@@ -2463,7 +2856,13 @@ $homeEnabled=$isHome?$db->query('SELECT id FROM addons WHERE enabled=1')->fetchA
 $menuAddons=$db->query("SELECT id,menu_name FROM addons WHERE enabled=1 AND menu_name<>'' ORDER BY sort_order,id")->fetchAll();
 $editing=null;$editingManifest='';$allAddons=[];
 if($view==='admin'&&$admin){
-    $allAddons=gv_addons($db);$editId=gv_int($_GET['edit']??0,1,2147483647,0);
+    $allAddons=gv_addons($db);
+    $profiles=gv_catalog_groups($db,$key,false);
+    foreach($allAddons as $i=>$row){
+        $supported=$profiles[$row['id']]['info']['mediaTypes']??[];
+        if($supported)$allAddons[$i]['types']=json_encode(array_map(static fn($t)=>gv_live_type($t)?'Live TV':$t,$supported));
+    }
+    $editId=gv_int($_GET['edit']??0,1,2147483647,0);
     foreach($allAddons as $a)if((int)$a['id']===$editId){$editing=$a;break;}
     if($editing){try{$editingManifest=gv_open($editing['manifest_enc'],$key);}catch(GvError $e){$error='The saved manifest could not be opened. Enter a replacement URL.';}}
 }
@@ -3398,6 +3797,25 @@ body.gc-cinematic{isolation:isolate}
 .gc-addon-item strong{font-size:12px;line-height:1.3;color:#eee;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.gc-addon-item small{font-size:11px;color:#a7a3b3;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .gc-addon-item:hover .gc-addon-art,.gc-addon-item:focus-visible .gc-addon-art{border-color:#a66cff;box-shadow:0 0 0 1px #a66cff55}.gc-addon-art span{overflow-wrap:anywhere}
 @media(max-width:560px){.gc-shell .gc-addon-toolbar input:not([type=hidden]),.gc-shell .gc-addon-toolbar select{flex:1 1 125px;max-width:none}.gc-addon-item{flex-basis:132px}.gc-addon-heading h3{font-size:15px}}
+
+/* Admin add-on management only */
+#admin-addons .gc-admin-addon-grid{display:grid;grid-template-columns:minmax(0, 0.85fr) minmax(0,1.15fr);gap:18px;align-items:start}
+#admin-addons .card{padding:22px;min-width:0}
+#admin-addons .gc-addon-eyebrow{font-size:11px;letter-spacing:1.4px;color:#b99aff;font-weight:700;margin-bottom:8px}
+#admin-addons .gc-addon-count{font-size:12px;color:#c8b5e8;background:#ffffff09;border:1px solid #ffffff18;padding:6px 10px;border-radius:8px;white-space:nowrap}
+#admin-addons .section-title{flex-wrap:wrap;gap:8px;margin-bottom:14px}
+#admin-addons .addon-row{padding:12px;margin:8px 0;border:1px solid #ffffff12;border-radius:10px;background:#ffffff03;display:flex;flex-wrap:wrap;gap:10px}
+#admin-addons .addon-row>div:first-child{flex:1 1 130px}
+#admin-addons .addon-row .btn-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+#admin-addons .addon-row .mini{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0}
+#admin-addons .addon-row .check{margin:0;font-size:12px}
+#admin-addons .addon-row .btn{min-height:36px;padding:8px 12px;font-size:13px}
+#admin-addons .state{display:inline-block;padding:3px 8px;border-radius:6px;background:#54c99b12;margin-top:5px;font-size:11px}
+#admin-addons .state.off{background:#ffffff0b}
+#admin-addons textarea{min-height:86px;resize:vertical}
+@media(max-width:1050px){#admin-addons .gc-admin-addon-grid{grid-template-columns:1fr}}
+@media(max-width:560px){#admin-addons .card{padding:15px}#admin-addons .addon-row .btn-row{width:100%}}
+
 </style>
 </head>
 <?php
@@ -3411,44 +3829,7 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
 ?><div id="gc-page-ambient" class="gc-page-ambient" data-src="<?=gv_e($gcAmbientSrc)?>" aria-hidden="true"></div><?php endif;?>
 <?php if(!$playerOnly):?>
 <header class="top">
-    <a class="brand" href="<?=gv_link()?>" aria-label="<?=gv_e($site)?>"><?php if($site==='GameChanger OTT'):?>
-    <svg xmlns="http://www.w3.org/2000/svg" class="gc-header-lockup" viewBox="0 0 430 82" role="img" aria-label="GameChanger OTT" preserveAspectRatio="xMinYMid meet">
-<title>GameChanger OTT</title>
-<defs>
- <linearGradient id="gc-header-metal-face" x1="0" y1="15" x2="0" y2="44" gradientUnits="userSpaceOnUse">
-  <stop offset="0" stop-color="#fff"/><stop offset=".29" stop-color="#f3f4fb"/><stop offset=".49" stop-color="#c0c4d6"/><stop offset=".53" stop-color="#e1e3ee"/><stop offset="1" stop-color="#a7aaba"/>
- </linearGradient>
- <linearGradient id="gc-header-metal-edge" x1="0" y1="14" x2="0" y2="45" gradientUnits="userSpaceOnUse">
-  <stop stop-color="#fff"/><stop offset=".5" stop-color="#dee3f0"/><stop offset="1" stop-color="#79788f"/>
- </linearGradient>
- <linearGradient id="gc-header-purple-left" x1="8" y1="8" x2="26" y2="77" gradientUnits="userSpaceOnUse">
-  <stop stop-color="#f4d9ff"/><stop offset=".25" stop-color="#c98aff"/><stop offset=".63" stop-color="#8f3cfa"/><stop offset="1" stop-color="#6f2bdf"/>
- </linearGradient>
- <linearGradient id="gc-header-purple-top" x1="12" y1="6" x2="75" y2="42" gradientUnits="userSpaceOnUse">
-  <stop stop-color="#f3d6ff"/><stop offset=".35" stop-color="#bb69ff"/><stop offset="1" stop-color="#7633d5"/>
- </linearGradient>
- <linearGradient id="gc-header-purple-bottom" x1="75" y1="41" x2="13" y2="74" gradientUnits="userSpaceOnUse">
-  <stop stop-color="#b765ff"/><stop offset=".44" stop-color="#8a36ed"/><stop offset="1" stop-color="#3d1b82"/>
- </linearGradient>
- <linearGradient id="gc-header-purple-rim" x1="12" y1="7" x2="68" y2="58" gradientUnits="userSpaceOnUse">
-  <stop stop-color="#f5ddff"/><stop offset=".42" stop-color="#bb72ff"/><stop offset="1" stop-color="#6d31cd"/>
- </linearGradient>
- <linearGradient id="gc-header-ott-face" x1="0" y1="55" x2="0" y2="68" gradientUnits="userSpaceOnUse"><stop stop-color="#f0eaff"/><stop offset="1" stop-color="#b7abc9"/></linearGradient>
- <linearGradient id="gc-header-brand-rule"><stop stop-color="#a959f3" stop-opacity=".75"/><stop offset=".62" stop-color="#cda6f3" stop-opacity=".3"/><stop offset="1" stop-color="#cda6f3" stop-opacity="0"/></linearGradient>
-</defs>
-<!-- Three independently shaded faces form a continuous faceted play emblem. -->
-<path d="M11 10 76 44 11 80Z M25 29V58L52 44Z" fill="#190b39" fill-rule="evenodd" transform="translate(1 1)"/>
-<path d="M11 5 23 23 23 55 11 75Z" fill="url(#gc-header-purple-left)"/>
-<path d="M11 5 78 41 55 41 23 23Z" fill="url(#gc-header-purple-top)"/>
-<path d="M78 41 11 75 23 55 55 41Z" fill="url(#gc-header-purple-bottom)"/>
-<path d="M11 5 78 41 11 75Z M23 23V55L55 41Z" fill="none" stroke="url(#gc-header-purple-rim)" stroke-width="1.2" stroke-linejoin="round"/>
-<path d="M13 8 74 41M13 72V9M25 26 54 41" fill="none" stroke="#f5ddff" stroke-opacity=".47" stroke-width=".8" stroke-linecap="round"/>
-<path d="M102.54 44Q99.6 44 97.21 42.71Q94.82 41.41 93.41 38.92Q92 36.43 92 32.85V26.15Q92 20.78 95.11 17.89Q98.21 15 103.53 15Q108.8 15 111.68 17.73Q114.56 20.46 114.56 25.12V25.28H109.25V24.96Q109.25 23.48 108.61 22.29Q107.98 21.09 106.71 20.4Q105.45 19.7 103.53 19.7Q100.66 19.7 99.03 21.41Q97.39 23.13 97.39 26.07V32.93Q97.39 35.83 99.03 37.61Q100.66 39.38 103.61 39.38Q106.55 39.38 107.9 37.87Q109.25 36.35 109.25 34.04V33.64H102.46V29.18H114.56V43.44H109.57V40.77H108.84Q108.55 41.45 107.92 42.21Q107.29 42.96 106.02 43.48Q104.75 44 102.54 44ZM121.67 43.44 129.19 15.56H138.59L146.11 43.44H140.55L139 37.31H128.78L127.23 43.44ZM130.05 32.45H137.73L134.26 18.86H133.52ZM153.47 43.44V15.56H163.48L168.43 39.86H169.16L174.11 15.56H184.12V43.44H178.89V19.42H178.15L173.25 43.44H164.34L159.43 19.42H158.7V43.44ZM193.44 43.44V15.56H211.83V20.34H198.83V26.99H210.69V31.77H198.83V38.66H212.07V43.44ZM230.87 44Q225.56 44 222.46 41.11Q219.35 38.22 219.35 32.85V26.15Q219.35 20.78 222.46 17.89Q225.56 15 230.87 15Q236.15 15 239.03 17.81Q241.91 20.62 241.91 25.52V25.76H236.6V25.36Q236.6 22.89 235.19 21.29Q233.78 19.7 230.87 19.7Q228.01 19.7 226.38 21.41Q224.74 23.13 224.74 26.07V32.93Q224.74 35.83 226.38 37.57Q228.01 39.3 230.87 39.3Q233.78 39.3 235.19 37.69Q236.6 36.07 236.6 33.64V32.93H241.91V33.48Q241.91 38.38 239.03 41.19Q236.15 44 230.87 44ZM250.25 43.44V15.56H255.64V27.07H266.27V15.56H271.66V43.44H266.27V31.85H255.64V43.44ZM279.02 43.44 286.54 15.56H295.94L303.46 43.44H297.9L296.35 37.31H286.13L284.58 43.44ZM287.4 32.45H295.08L291.61 18.86H290.87ZM310.82 43.44V15.56H321.07L326.75 39.86H327.49V15.56H332.8V43.44H322.55L316.86 19.14H316.13V43.44ZM352.01 44Q349.07 44 346.68 42.71Q344.29 41.41 342.88 38.92Q341.47 36.43 341.47 32.85V26.15Q341.47 20.78 344.57 17.89Q347.68 15 352.99 15Q358.27 15 361.15 17.73Q364.03 20.46 364.03 25.12V25.28H358.71V24.96Q358.71 23.48 358.08 22.29Q357.45 21.09 356.18 20.4Q354.91 19.7 352.99 19.7Q350.13 19.7 348.5 21.41Q346.86 23.13 346.86 26.07V32.93Q346.86 35.83 348.5 37.61Q350.13 39.38 353.07 39.38Q356.02 39.38 357.37 37.87Q358.71 36.35 358.71 34.04V33.64H351.93V29.18H364.03V43.44H359.04V40.77H358.31Q358.02 41.45 357.39 42.21Q356.75 42.96 355.49 43.48Q354.22 44 352.01 44ZM373.1 43.44V15.56H391.49V20.34H378.5V26.99H390.35V31.77H378.5V38.66H391.74V43.44ZM399.67 43.44V15.56H412.09Q414.79 15.56 416.79 16.47Q418.79 17.39 419.9 19.06Q421 20.74 421 23.01V23.48Q421 25.99 419.77 27.55Q418.55 29.1 416.75 29.82V30.54Q418.38 30.62 419.28 31.63Q420.18 32.65 420.18 34.32V43.44H414.79V35.08Q414.79 34.12 414.28 33.52Q413.77 32.93 412.58 32.93H405.06V43.44ZM405.06 28.15H411.52Q413.44 28.15 414.52 27.13Q415.61 26.11 415.61 24.44V24.04Q415.61 22.37 414.54 21.35Q413.48 20.34 411.52 20.34H405.06Z" fill="#191a2b" stroke="#101121" stroke-width="1.35" transform="translate(0 1.6)"/>
-<path d="M102.54 44Q99.6 44 97.21 42.71Q94.82 41.41 93.41 38.92Q92 36.43 92 32.85V26.15Q92 20.78 95.11 17.89Q98.21 15 103.53 15Q108.8 15 111.68 17.73Q114.56 20.46 114.56 25.12V25.28H109.25V24.96Q109.25 23.48 108.61 22.29Q107.98 21.09 106.71 20.4Q105.45 19.7 103.53 19.7Q100.66 19.7 99.03 21.41Q97.39 23.13 97.39 26.07V32.93Q97.39 35.83 99.03 37.61Q100.66 39.38 103.61 39.38Q106.55 39.38 107.9 37.87Q109.25 36.35 109.25 34.04V33.64H102.46V29.18H114.56V43.44H109.57V40.77H108.84Q108.55 41.45 107.92 42.21Q107.29 42.96 106.02 43.48Q104.75 44 102.54 44ZM121.67 43.44 129.19 15.56H138.59L146.11 43.44H140.55L139 37.31H128.78L127.23 43.44ZM130.05 32.45H137.73L134.26 18.86H133.52ZM153.47 43.44V15.56H163.48L168.43 39.86H169.16L174.11 15.56H184.12V43.44H178.89V19.42H178.15L173.25 43.44H164.34L159.43 19.42H158.7V43.44ZM193.44 43.44V15.56H211.83V20.34H198.83V26.99H210.69V31.77H198.83V38.66H212.07V43.44ZM230.87 44Q225.56 44 222.46 41.11Q219.35 38.22 219.35 32.85V26.15Q219.35 20.78 222.46 17.89Q225.56 15 230.87 15Q236.15 15 239.03 17.81Q241.91 20.62 241.91 25.52V25.76H236.6V25.36Q236.6 22.89 235.19 21.29Q233.78 19.7 230.87 19.7Q228.01 19.7 226.38 21.41Q224.74 23.13 224.74 26.07V32.93Q224.74 35.83 226.38 37.57Q228.01 39.3 230.87 39.3Q233.78 39.3 235.19 37.69Q236.6 36.07 236.6 33.64V32.93H241.91V33.48Q241.91 38.38 239.03 41.19Q236.15 44 230.87 44ZM250.25 43.44V15.56H255.64V27.07H266.27V15.56H271.66V43.44H266.27V31.85H255.64V43.44ZM279.02 43.44 286.54 15.56H295.94L303.46 43.44H297.9L296.35 37.31H286.13L284.58 43.44ZM287.4 32.45H295.08L291.61 18.86H290.87ZM310.82 43.44V15.56H321.07L326.75 39.86H327.49V15.56H332.8V43.44H322.55L316.86 19.14H316.13V43.44ZM352.01 44Q349.07 44 346.68 42.71Q344.29 41.41 342.88 38.92Q341.47 36.43 341.47 32.85V26.15Q341.47 20.78 344.57 17.89Q347.68 15 352.99 15Q358.27 15 361.15 17.73Q364.03 20.46 364.03 25.12V25.28H358.71V24.96Q358.71 23.48 358.08 22.29Q357.45 21.09 356.18 20.4Q354.91 19.7 352.99 19.7Q350.13 19.7 348.5 21.41Q346.86 23.13 346.86 26.07V32.93Q346.86 35.83 348.5 37.61Q350.13 39.38 353.07 39.38Q356.02 39.38 357.37 37.87Q358.71 36.35 358.71 34.04V33.64H351.93V29.18H364.03V43.44H359.04V40.77H358.31Q358.02 41.45 357.39 42.21Q356.75 42.96 355.49 43.48Q354.22 44 352.01 44ZM373.1 43.44V15.56H391.49V20.34H378.5V26.99H390.35V31.77H378.5V38.66H391.74V43.44ZM399.67 43.44V15.56H412.09Q414.79 15.56 416.79 16.47Q418.79 17.39 419.9 19.06Q421 20.74 421 23.01V23.48Q421 25.99 419.77 27.55Q418.55 29.1 416.75 29.82V30.54Q418.38 30.62 419.28 31.63Q420.18 32.65 420.18 34.32V43.44H414.79V35.08Q414.79 34.12 414.28 33.52Q413.77 32.93 412.58 32.93H405.06V43.44ZM405.06 28.15H411.52Q413.44 28.15 414.52 27.13Q415.61 26.11 415.61 24.44V24.04Q415.61 22.37 414.54 21.35Q413.48 20.34 411.52 20.34H405.06Z" fill="url(#gc-header-metal-face)" stroke="url(#gc-header-metal-edge)" stroke-width=".37" stroke-linejoin="round"/>
-<path d="M101.28 68Q97.96 68 95.98 66.71Q94 65.41 94 62.93V60.07Q94 57.59 95.98 56.29Q97.96 55 101.28 55Q104.62 55 106.6 56.29Q108.58 57.59 108.58 60.07V62.93Q108.58 65.41 106.6 66.71Q104.62 68 101.28 68ZM101.28 66.66Q103.69 66.66 105.02 65.69Q106.35 64.71 106.35 62.98V60.02Q106.35 58.29 105.02 57.31Q103.69 56.34 101.28 56.34Q98.89 56.34 97.56 57.31Q96.23 58.29 96.23 60.02V62.98Q96.23 64.71 97.56 65.69Q98.89 66.66 101.28 66.66ZM128.02 67.75V56.61H122.05V55.25H136.23V56.61H130.25V67.75ZM154.79 67.75V56.61H148.82V55.25H163V56.61H157.02V67.75Z" fill="url(#gc-header-ott-face)"/>
-<path d="M179 62H419" fill="none" stroke="url(#gc-header-brand-rule)" stroke-width="1.4"/>
-</svg>
-    <?php else:?><span class="brand-mark" aria-hidden="true"></span><span><?=gv_e($site)?></span><?php endif;?></a>
+    <a class="brand" href="<?=gv_link()?>" aria-label="<?=gv_e($site)?>"><?php gv_brand_logo($site,false);?></a>
     <nav class="nav" aria-label="Catalog">
         <a class="<?=$isHome?'active':''?>" href="<?=gv_link()?>" <?=$isHome?'aria-current="page"':''?>>Home</a>
         <a class="<?=!$isHome&&!$multiSearch&&$view==='catalog'&&$type==='movie'?'active':''?>" href="<?=gv_link(['type'=>'movie'])?>">Movies</a>
@@ -3500,25 +3881,23 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
         </div>
         <label class="check"><input type="checkbox" name="clear_tmdb" value="1">Remove saved TMDB credential</label>
         <p class="help">Playback is public. Only the administrator needs to sign in.</p>
-        <label class="check"><input type="checkbox" name="distribution_rights" value="1" required>I have permission to make these sources available to public viewers, including any required metadata and media licensing.</label>
         <p class="help">Playback uses compatible HTTPS stream URLs returned by your configured add-ons. Signed media URLs are visible to the viewer's browser; add-on configuration credentials stay on the server.</p>
         <div class="form-actions"><button type="submit" class="btn">Save settings</button></div></form>
         </section>
 </section><section id="admin-addons" class="gc-admin-section"><div class="gc-admin-addon-grid">        <section class="card">
-        <h2><?=$editing?'Edit add-on':'Add Stremio add-on'?></h2>
+        <div class="gc-addon-eyebrow">PROVIDER CONFIGURATION</div><h2><?=$editing?'Edit add-on':'Add Stremio add-on'?></h2><p class="help">Configure a source and its navigation preferences.</p>
         <form method="post"><input type="hidden" name="csrf" value="<?=gv_csrf()?>"><input type="hidden" name="action" value="addon_save"><input type="hidden" name="addon_id" value="<?=(int)($editing['id']??0)?>">
         <div class="form-grid">
             <label class="field wide">Display name<input name="name" maxlength="120" value="<?=gv_e($editing['name']??'')?>" placeholder="Use add-on name"></label>
-            <label class="field wide">Configured HTTPS manifest URL<textarea name="manifest" rows="4" autocomplete="off" spellcheck="false" <?=$editing?'':'required'?> placeholder="https://addon.example/manifest.json"><?=gv_e($editingManifest)?></textarea><span class="help">Use the full manifest URL of an authorized add-on. Enabled sources are queried for movies and series.</span></label>
-            <label class="field wide">Custom navigation name<input name="menu_name" maxlength="60" value="<?=gv_e($editing['menu_name']??'')?>" placeholder="e.g. Sports"><span class="help">Leave blank to hide the dedicated menu.</span></label>
+            <label class="field wide">Configured HTTPS manifest URL<textarea name="manifest" rows="4" autocomplete="off" spellcheck="false" <?=$editing?'':'required'?> placeholder="https://addon.example/manifest.json"><?=gv_e($editingManifest)?></textarea><span class="help">Enter the full manifest URL. Enabled sources are queried for movies and series.</span></label>
+            <label class="field wide">Custom navigation name<input name="menu_name" list="gc-menu-options" maxlength="60" value="<?=gv_e($editing['menu_name']??'')?>" placeholder="Live TV or Sports"><datalist id="gc-menu-options"><option value="Live TV"></option><option value="Sports"></option></datalist><span class="help">Leave blank to hide the dedicated menu.</span></label>
             <label class="field">Display order<input name="sort_order" type="number" min="0" max="9999" value="<?=(int)($editing['sort_order']??0)?>"></label>
         </div>
         <label class="check"><input type="checkbox" name="enabled" value="1" <?=!$editing||(int)$editing['enabled']?'checked':''?>>Enable this add-on</label>
-        <label class="check"><input type="checkbox" name="rights" value="1" required>I confirm I am authorized to use this add-on in this player.</label>
         <div class="form-actions"><button class="btn" type="submit"><?=$editing?'Update add-on':'Verify &amp; add'?></button><?php if($editing):?><a class="btn secondary" href="<?=gv_link(['view'=>'admin'])?>">Cancel</a><?php endif;?></div></form>
         </section>
-    <section class="card"><div class="section-title"><h2>Saved add-ons</h2><span class="muted small"><?=count($allAddons)?></span></div>
-    <?php if(!$allAddons):?><p class="muted">No configured add-ons. Add an authorized manifest above.</p><?php endif;?>
+    <section class="card"><div class="section-title"><h2>Saved add-ons</h2><span class="gc-addon-count"><?=count($allAddons)?> total · <?=count(array_filter($allAddons,static fn($a)=>(int)$a['enabled']===1))?> enabled</span></div>
+    <?php if(!$allAddons):?><p class="muted">No configured add-ons. Add a manifest using the form.</p><?php endif;?>
     <?php foreach($allAddons as $a):?>
     <div class="addon-row"><div><strong><?=gv_e($a['name'])?></strong><div class="small muted"><?=gv_e(implode(' · ',json_decode($a['types'],true)?:[]))?></div><span class="state <?=((int)$a['enabled']?'':'off')?>"><?=((int)$a['enabled']?'Enabled':'Disabled')?></span></div><div class="btn-row"><a class="btn secondary" href="<?=gv_link(['view'=>'admin','edit'=>(int)$a['id']])?>#admin-addons">Edit</a><form method="post" class="mini"><input type="hidden" name="csrf" value="<?=gv_csrf()?>"><input type="hidden" name="action" value="addon_delete"><input type="hidden" name="addon_id" value="<?=(int)$a['id']?>"><label class="check"><input type="checkbox" name="confirm_delete" value="1" required>Confirm</label><button class="btn danger" type="submit">Remove</button></form></div></div>
     <?php endforeach;?></section>
@@ -3678,39 +4057,46 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
 <?php elseif($view==='catalogs'):?>
     <div class="section-title catalog-title"><h1><?=gv_e($catalogAddonId?(($catalogGroups[$catalogAddonId]['addon']['menu_name']??'')?:($catalogGroups[$catalogAddonId]['addon']['name']??'Add-on catalogs')):'Add-on catalogs')?></h1></div>
     <div class="gc-addon-hub">
+    <?php if(!$catalogAddonId||!empty($catalogGroups[$catalogAddonId]['info']['catalogs'])):?>
     <form class="gc-addon-toolbar" method="get" action="<?=gv_link()?>">
       <input type="hidden" name="view" value="catalogs"><input type="hidden" name="addon" value="<?=$catalogAddonId?>">
       <?php if($catalogAddonId):?><input aria-label="Search add-on" name="addon_q" type="search" maxlength="140" value="<?=gv_e($addonQuery)?>" placeholder="Search this add-on"><?php endif;?>
       <input aria-label="Filter categories" name="catalog_search" type="search" maxlength="140" value="<?=gv_e($catalogSearch)?>" placeholder="Filter categories">
-      <select aria-label="Content type" name="kind"><option value="">All types</option><?php $kinds=[];foreach($catalogGroups as $g)foreach($g['info']['catalogs']??[] as $c)$kinds[$c['type']]=true;foreach(array_keys($kinds) as $k):?><option value="<?=gv_e($k)?>" <?=$catalogKind===$k?'selected':''?>><?=gv_e(ucfirst($k))?></option><?php endforeach;?></select>
+      <select aria-label="Content type" name="kind"><option value="">All types</option><?php $kinds=[];foreach($catalogGroups as $g)foreach($g['info']['catalogs']??[] as $c)$kinds[$c['type']]=true;foreach(array_keys($kinds) as $k):?><option value="<?=gv_e($k)?>" <?=$catalogKind===$k?'selected':''?>><?=gv_e(gv_live_type((string)$k)?'Live TV':ucfirst($k))?></option><?php endforeach;?></select>
       <button class="btn">Search</button><a class="btn secondary" href="<?=gv_link(['view'=>'catalogs','addon'=>$catalogAddonId])?>">Reset</a>
     </form>
-    <?php if($catalogAddonId&&isset($catalogGroups[$catalogAddonId])):?>
-    <?php if($addonQuery!==''):?>
-    <?php if(!$addonResults):?><p class="muted">No searchable catalogs returned results. Catalogs requiring additional filters can be searched individually below.</p><?php endif;?>
-    <?php foreach($addonResults as [$cat,$tiles]):?><section class="catalog-group"><h2><?=gv_e($cat['name'])?></h2><a class="btn secondary" href="<?=gv_link(['view'=>'addon_catalog','addon'=>$catalogAddonId,'catalog'=>$cat['key'],'extra'=>['search'=>$addonQuery]])?>">Open results</a><div class="grid catalog-grid"><?php foreach($tiles as $tile):?><a class="poster-card" href="<?=gv_link(gv_native_target($catalogAddonId,$tile['native_type']??$cat['type'],$tile['id'],$cat['key'],['search'=>$addonQuery]))?>"><div class="poster-image"><?php if($tile['poster']):?><img loading="lazy" referrerpolicy="no-referrer" src="<?=gv_e($tile['poster'])?>" alt=""><?php endif;?></div><span class="poster-title"><?=gv_e($tile['title'])?></span></a><?php endforeach;?></div></section><?php endforeach;?>
-    <?php if($addonErrors):?><p class="muted">Some catalogs could not be searched.</p><?php endif;?>
-    <?php endif;endif;?>
+    <?php endif;if(!$catalogAddonId)$addonQuery='';?>
+    <p id="gc-query-state" role="status" class="muted" <?=$addonQuery===''?'hidden':''?>>Searching catalogs…</p>
     <?php $visibleCatalogs=0;foreach($catalogGroups as $addonId=>$group):
         $info=$group['info'];$matches=[];
         foreach($info['catalogs']??[] as $cat){
             if($catalogKind!==''&&$cat['type']!==$catalogKind)continue;
             if($catalogSearch!==''&&stripos($cat['name'].' '.$group['addon']['name'],$catalogSearch)===false)continue;
+            if($addonQuery!==''&&!in_array('search',array_column($cat['extras']??[],'name'),true))continue;
             $matches[]=$cat;
         }
         if(!$matches&&($catalogKind!==''||$catalogSearch!==''))continue;
     ?>
     <section class="catalog-group">
-        <div class="section-title"><h2><?=gv_e($group['addon']['name'])?></h2><span class="muted small"><?=count($info['catalogs']??[])?> catalogs</span></div>
+        <div class="section-title"><h2><?=gv_e($group['addon']['name'])?></h2><span class="muted small"><?=!$matches&&!empty($info['hasStream'])?'Stream provider':count($matches).' catalogs'?></span></div>
         <?php if($matches):?><nav class="gc-addon-tabs" aria-label="Categories">
-            <?php foreach($matches as $cat):?><a href="#gc-cat-<?=$addonId?>-<?=gv_e($cat['key'])?>"><?=gv_e($cat['name'])?></a><?php endforeach;?>
+            <?php foreach($matches as $cat):?><a href="#gc-cat-<?=$addonId?>-<?=gv_e($cat['key'])?>"><?=gv_e($cat['name'])?><?php if(gv_catalog_only($info)&&in_array($cat['type'],['movie','series'],true)):?> · <?=$cat['type']==='movie'?'Movies':'Series'?><?php endif;?></a><?php endforeach;?>
         </nav>
-        <?php foreach($matches as $cat):$visibleCatalogs++;$open=gv_url(['view'=>'addon_catalog','addon'=>$addonId,'catalog'=>$cat['key']]);?>
-        <section class="gc-addon-shelf" id="gc-cat-<?=$addonId?>-<?=gv_e($cat['key'])?>" data-feed="<?=gv_link(['view'=>'addon_feed','addon'=>$addonId,'catalog'=>$cat['key']])?>">
-          <div class="gc-addon-heading"><h3><?=gv_e($cat['name'])?></h3><a class="view-all" href="<?=gv_e($open)?>">View all ›</a></div>
+        <?php foreach($matches as $cat):$visibleCatalogs++;$open=gv_url(['view'=>'addon_catalog','addon'=>$addonId,'catalog'=>$cat['key'],'extra'=>$addonQuery!==''?['search'=>$addonQuery]:[]]);?>
+        <section class="gc-addon-shelf" data-daily="<?=str_starts_with($cat['id'],'top-streaming-random')?1:0?>" id="gc-cat-<?=$addonId?>-<?=gv_e($cat['key'])?>" data-feed="<?=gv_link(['view'=>'addon_feed','addon'=>$addonId,'catalog'=>$cat['key'],'addon_q'=>$addonQuery])?>">
+          <div class="gc-addon-heading"><h3><?=gv_e($cat['name'])?><?php if(gv_catalog_only($info)&&in_array($cat['type'],['movie','series'],true)):?> · <?=$cat['type']==='movie'?'Movies':'Series'?><?php endif;?></h3><a class="view-all" href="<?=gv_e($open)?>">View all ›</a></div>
           <div class="gc-addon-rail" aria-live="polite"><p class="muted">Loading catalog…</p></div>
         </section><?php endforeach;?>
         <?php elseif($admin&&(!empty($info['configurationRequired'])||!empty($info['error']))):?><p class="muted"><?=gv_e($info['error']?:'Configure the add-on and save its generated manifest URL.')?></p>
+        <?php elseif(empty($info['catalogs'])&&!empty($info['hasStream'])):
+            $options=$info['mediaTypes'];if(in_array('anime',$options,true))$options=array_unique(array_merge(['anime'],$options));?>
+        <?php if(array_intersect(['movie','series'],$options)):?><p class="muted">Available in matching movie and series searches. You can also open a provider ID directly.</p><?php endif;?>
+        <form class="gc-addon-toolbar" method="get" action="<?=gv_link()?>">
+          <input type="hidden" name="view" value="addon_title"><input type="hidden" name="addon" value="<?=$addonId?>">
+          <select name="native_type" aria-label="Media type"><?php foreach($options as $opt):?><option value="<?=gv_e($opt)?>"><?=gv_e(gv_live_type($opt)?'Live TV':ucfirst($opt))?></option><?php endforeach;?></select>
+          <input name="meta" required maxlength="512" aria-label="Provider ID" placeholder="<?=in_array('anime',$options,true)?'e.g. kitsu:123':'Provider ID'?>">
+          <button class="btn">Open ID</button>
+        </form>
         <?php else:?><p class="muted">No catalog resources declared.</p><?php endif;?>
     </section>
     <?php endforeach;?>
@@ -3719,10 +4105,29 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
 
     </div>
     <script nonce="<?=gv_e($nonce)?>">
-    (()=>{const shelves=[...document.querySelectorAll('.gc-addon-shelf')],queue=[];let active=0;
-    function pump(){while(active<2&&queue.length){const shelf=queue.shift();active++;load(shelf).finally(()=>{active--;pump();});}}
-    async function load(shelf){const rail=shelf.querySelector('.gc-addon-rail');try{const r=await fetch(shelf.dataset.feed,{credentials:'same-origin'});if(!r.ok)throw Error();const d=await r.json();rail.replaceChildren();if(!d.tiles?.length){rail.textContent=d.required?'Choose filters using View all.':'No items currently available.';return;}for(const t of d.tiles){const a=document.createElement('a');a.className='gc-addon-item';a.href=t.url;const art=document.createElement('div');art.className='gc-addon-art';const fallback=document.createElement('span');fallback.textContent=t.title;art.append(fallback);if(t.poster){const img=document.createElement('img');img.loading='lazy';img.referrerPolicy='no-referrer';img.alt='';img.src=t.poster;img.addEventListener('error',()=>img.remove());art.append(img);}const title=document.createElement('strong');title.textContent=t.title;a.append(art,title);if(t.year){const meta=document.createElement('small');meta.textContent=t.year;a.append(meta);}rail.append(a);}}catch(e){rail.textContent='Catalog unavailable. Open View all to retry.';}}
-    if('IntersectionObserver' in window){const observer=new IntersectionObserver(entries=>{for(const e of entries)if(e.isIntersecting){observer.unobserve(e.target);queue.push(e.target);}pump();},{rootMargin:'250px'});shelves.forEach(s=>observer.observe(s));}else{queue.push(...shelves);pump();}})();
+    (()=>{const shelves=[...document.querySelectorAll('.gc-addon-shelf')],queue=[];
+    const state=document.getElementById('gc-query-state'),searching=!state.hidden;
+    let active=0,done=0,hits=0,errors=0;
+    function summary(){
+        if(!searching)return;
+        state.textContent=done<shelves.length?'Searching catalogs… '+done+' / '+shelves.length:
+            (hits?hits+' catalogs with results':'No results')+(errors?' · '+errors+' unavailable':'');
+    }
+    function pump(){while(active<2&&queue.length){const shelf=queue.shift();active++;load(shelf).finally(()=>{active--;done++;summary();pump();});}}
+    async function load(shelf){const rail=shelf.querySelector('.gc-addon-rail');try{const r=await fetch(shelf.dataset.feed,{credentials:'same-origin'});if(!r.ok)throw Error();const d=await r.json();rail.replaceChildren();if(!d.tiles?.length){if(searching&&!d.required){shelf.hidden=true;document.querySelector('a[href="#'+shelf.id+'"]')?.setAttribute('hidden','');return;}rail.textContent=d.required?'Choose filters using View all.':'No items currently available.';return;}hits++;for(const t of d.tiles){const a=document.createElement('a');a.className='gc-addon-item';a.href=t.url;const art=document.createElement('div');art.className='gc-addon-art';const fallback=document.createElement('span');fallback.textContent=t.title;art.append(fallback);if(t.poster){const img=document.createElement('img');img.loading='lazy';img.referrerPolicy='no-referrer';img.alt='';img.src=t.poster;img.addEventListener('error',()=>img.remove());art.append(img);}const title=document.createElement('strong');title.textContent=t.title;a.append(art,title);if(t.year){const meta=document.createElement('small');meta.textContent=t.year;a.append(meta);}rail.append(a);}}catch(e){errors++;rail.textContent='Catalog unavailable. Open View all to retry.';}}
+    let catalogDay=new Date().toISOString().slice(0,10);
+    function checkRotation(){
+        if(document.hidden||searching)return;
+        const today=new Date().toISOString().slice(0,10);if(today===catalogDay)return;
+        catalogDay=today;
+        for(const shelf of shelves)if(shelf.dataset.daily==='1'&&shelf.querySelector('.gc-addon-item')&&!queue.includes(shelf))queue.push(shelf);
+        pump();
+    }
+    if(shelves.some(s=>s.dataset.daily==='1')){
+        setInterval(checkRotation,60000);document.addEventListener('visibilitychange',checkRotation);
+        window.addEventListener('pageshow',checkRotation);
+    }
+    summary();if(!searching&&'IntersectionObserver' in window){const observer=new IntersectionObserver(entries=>{for(const e of entries)if(e.isIntersecting){observer.unobserve(e.target);queue.push(e.target);}pump();},{rootMargin:'250px'});shelves.forEach(s=>observer.observe(s));}else{queue.push(...shelves);pump();}})();
     </script>
 
 <?php elseif($view==='addon_catalog'):?>
@@ -3742,7 +4147,7 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
     <?php elseif($catalogTiles):?><div class="grid catalog-grid">
         <?php foreach($catalogTiles as $tile):
             $target=gv_native_target($catalogAddonId,$tile['native_type']??$descriptor['type'],$tile['id'],$catalogKey,$catalogFilter);
-        ?><a class="poster-card" href="<?=gv_link($target)?>"><div class="poster-image"><?php if($tile['poster']!==''):?><img loading="lazy" referrerpolicy="no-referrer" src="<?=gv_e($tile['poster'])?>" alt="<?=gv_e($tile['title'])?>"><?php else:?><span class="no-poster"><?=gv_e($tile['title'])?></span><?php endif;?></div><span class="poster-title"><?=gv_e($tile['title'])?></span><span class="poster-year"><?=gv_e($tile['year']?:ucfirst($tile['native_type']??$descriptor['type']))?></span></a><?php endforeach;?>
+        ?><a class="poster-card" href="<?=gv_link($target)?>"><div class="poster-image"><?php if($tile['poster']!==''):?><img loading="lazy" referrerpolicy="no-referrer" src="<?=gv_e($tile['poster'])?>" alt="<?=gv_e($tile['title'])?>"><?php else:?><span class="no-poster"><?=gv_e($tile['title'])?></span><?php endif;?></div><span class="poster-title"><?=gv_e($tile['title'])?></span><span class="poster-year"><?=gv_e($tile['year']?:(gv_live_type($descriptor['type'])?'Live TV':ucfirst($tile['native_type']??$descriptor['type'])))?></span></a><?php endforeach;?>
     </div><?php elseif(!$error):?><div class="card empty">No titles returned by this catalog.</div><?php endif;?>
     <?php if($catalogCanSkip&&!$catalogMissing&&!$error):
         $navFilter=$catalogFilter;unset($navFilter['skip']);
@@ -3756,7 +4161,7 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
 <?php elseif($view==='addon_title'):?>
     <?php if($details&&!$error):?><div class="section-title catalog-title"><h1><?=gv_e(gv_title($details))?></h1></div>
     <?php if($nativeVideos):?><section class="card gc-episodes" id="gc-episodes" aria-labelledby="gc-episodes-title">
-    <div class="gc-episodes-header"><h2 id="gc-episodes-title">Choose an episode</h2></div>
+    <div class="gc-episodes-header"><h2 id="gc-episodes-title"><?=$liveChannel?'Choose a stream':'Choose an episode'?></h2></div>
     <div class="gc-episode-list"><?php $gcNativeNumber=0;foreach($nativeVideos as $vid=>$name):$gcNativeNumber++;?>
         <a class="gc-episode-row" href="<?=gv_link(array_replace($nativeTarget,['view'=>'watch','video'=>(string)$vid]))?>" aria-label="<?=gv_e('Play '.$name)?>">
             <span class="gc-episode-number"><?=gv_e(sprintf('%02d',$gcNativeNumber))?></span>
@@ -3803,7 +4208,13 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
     </section><?php endif;?>
 
 <?php elseif($view==='watch'):?>
-    <?php $playerControls=static function():void{?>
+    <?php if($liveChannel):?>
+    <style nonce="<?=gv_e($nonce)?>">
+    #gc-player-frame #gc-embed-ui :is(#gc-embed-back,#gc-embed-forward,#gc-embed-time,#gc-embed-progress,#gc-embed-speed-row,#gc-embed-runtime),
+    #player-back,#player-forward,.player-setting:has(#player-speed){display:none!important}
+    #gc-embed-ui .gc-live-label{background:#b61935;color:white;border-radius:4px;padding:3px 8px;font:bold 12px/1.3 Arial;letter-spacing:1px}
+    </style>
+    <?php endif;$playerControls=static function():void{?>
     <div class="player-toolbar">
         <label class="player-setting">Playback engine<select id="player-engine"><option value="auto">Auto detect</option><option value="native">Native / direct video</option><option value="hls">HLS (.m3u8)</option><option value="dash">MPEG-DASH (.mpd)</option><option value="ts">MPEG-TS (.ts / .m2ts)</option><option value="flv">FLV (.flv)</option></select></label>
         <button type="button" id="player-retry" class="btn secondary" disabled>Retry</button>
@@ -3813,7 +4224,7 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
         <label class="check player-setting"><input type="checkbox" id="player-auto-failover" checked>Auto switch sources</label>
     </div>
     <?php };?>
-    <?php if(!$playerOnly&&$details):?><div class="section-title"><h1 id="gc-watch-title"><?=gv_e(gv_title($details))?></h1><div class="btn-row"><a class="btn secondary" href="<?=$nativeRoute?gv_link(array_replace($nativeTarget,['view'=>'watch','video'=>$nativeVideo,'player_only'=>'1'])):gv_player_link($type,$id,$season,$episode)?>">Open fullscreen player</a><a id="gc-watch-back" class="btn secondary" href="<?=$nativeRoute?gv_link(count($nativeVideos)>1?$nativeTarget:$nativeBack):gv_link(['view'=>'title','type'=>$type,'id'=>$id,'season'=>$season,'episode'=>$episode])?>"><?=$nativeRoute?(count($nativeVideos)>1?'Back to episodes':'Back to category'):'Back to title'?></a></div></div>
+    <?php if(!$playerOnly&&$details):?><div class="section-title"><h1 id="gc-watch-title"><?=gv_e(gv_title($details))?></h1><div class="btn-row"><a class="btn secondary" href="<?=$nativeRoute?gv_link(array_replace($nativeTarget,['view'=>'watch','video'=>$nativeVideo,'player_only'=>'1'])):gv_player_link($type,$id,$season,$episode)?>">Open fullscreen player</a><a id="gc-watch-back" class="btn secondary" href="<?=$nativeRoute?gv_link(count($nativeVideos)>1?$nativeTarget:$nativeBack):gv_link(['view'=>'title','type'=>$type,'id'=>$id,'season'=>$season,'episode'=>$episode])?>"><?=$nativeRoute?(count($nativeVideos)>1?(gv_live_type($nativeType)?'Back to streams':'Back to episodes'):'Back to category'):'Back to title'?></a></div></div>
     <?php if(!$nativeRoute&&$type==='tv'):?><p class="muted" id="gc-watch-episode">Season <?=$season?> · Episode <?=$episode?> <?=gv_e($selectedEpisode['name']??'')?></p><?php endif;?><?php endif;?>
     <?php
         $watchQuery=$nativeRoute?array_replace($nativeTarget,['view'=>'watch']+($nativeVideo!==''?['video'=>$nativeVideo]:[])):['view'=>'watch','type'=>$type,'id'=>$id,'season'=>$season,'episode'=>$episode];
@@ -3825,55 +4236,18 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
         $retryQuery=$watchQuery+['full_search'=>'1']+$resumeQuery+$debugQuery;
     ?>
     <?php if($watchShell&&!$error):?><noscript><p class="muted">JavaScript is required for the player. <a href="<?=gv_link($stableQuery)?>">Open the standard playback page</a>.</p></noscript><?php endif;?>
-    <?php if(($streams||$watchShell)&&!$error):?><div class="layout <?=$playerOnly?'standalone-layout':''?> <?=$nativeRoute?'native-layout':''?>"><section class="playback-area"><div class="player<?=$watchShell?' gc-source-searching':''?>" id="gc-player-frame" tabindex="0" <?php if($watchShell):?>data-source-url="<?=gv_link($sourceQuery)?>" data-stable-url="<?=gv_link($stableQuery)?>"<?php endif;?> <?php if($browserWatch):?>data-retry-url="<?=gv_link($retryQuery)?>" data-full-search="<?=$fullSearch?'1':'0'?>"<?php endif;?>
+    <?php if(($streams||$watchShell)&&!$error):?><div class="layout <?=$playerOnly?'standalone-layout':''?> <?=$nativeRoute?'native-layout':''?>"><section class="playback-area"><div class="player<?=$watchShell?' gc-source-searching':''?>" id="gc-player-frame" data-live="<?=$liveChannel?'1':'0'?>"  tabindex="0" <?php if($watchShell):?>data-source-url="<?=gv_link($sourceQuery)?>" data-stable-url="<?=gv_link($stableQuery)?>"<?php endif;?> <?php if($browserWatch):?>data-retry-url="<?=gv_link($retryQuery)?>" data-full-search="<?=$fullSearch?'1':'0'?>"<?php endif;?>
     data-base="<?=gv_e(gv_url())?>" data-addon="<?=(int)($nativeRoute?$catalogAddonId:0)?>"
     data-runtime-check="<?=$browserWatch&&!$nativeRoute&&$type==='movie'?'1':'0'?>" data-expected-runtime="<?=!$nativeRoute&&$type==='movie'?(int)round((gv_content_runtime($details['runtime']??null)??0)*60):0?>" data-release-year="<?=!$nativeRoute&&$type==='movie'?gv_content_year($details['release_date']??null):0?>"
     data-key="<?=gv_e($nativeRoute?'native:'.$catalogAddonId.':'.hash('sha256',json_encode([$nativeType,$nativeMetaId,$playId],JSON_INVALID_UTF8_SUBSTITUTE)):$type.':'.$id.($type==='tv'?':'.$season.':'.$episode:''))?>"
     data-watch="<?=gv_link($nativeRoute?array_replace($nativeTarget,['view'=>'watch','video'=>$playId]):['view'=>'watch','type'=>$type,'id'=>$id,'season'=>$season,'episode'=>$episode])?>"
     data-name="<?=gv_e(gv_title($details))?>" data-episode="<?=gv_e($nativeRoute?($episodeTitle??''):($type==='tv'?'S'.$season.' E'.$episode:''))?>"
     data-genres="<?=gv_e(implode(',',array_map('intval',array_column((array)($details['genres']??[]),'id'))))?>"
-    data-image="<?=gv_e($nativeRoute?($watchShell?$nativeCachedPoster:gv_text($meta['background']??$meta['poster']??'',2048)):(gv_image($selectedEpisode['still_path']??$details['backdrop_path']??null,'w780')?:gv_image($details['poster_path']??null)))?>" aria-label="Video player"><span id="gc-page-media-title" hidden><?=gv_e($mediaTitle??gv_title($details))?></span><video id="video" controls playsinline preload="none" referrerpolicy="no-referrer"<?php if(($poster=gv_image($details['backdrop_path']??null,'w1280'))!==''):?> poster="<?=gv_e($poster)?>"<?php endif;?>></video>
+    data-image="<?=gv_e($nativeRoute?($watchShell?$nativeCachedPoster:gv_text($meta['background']??$meta['poster']??'',2048)):(gv_image($selectedEpisode['still_path']??$details['backdrop_path']??null,'w780')?:gv_image($details['poster_path']??null)))?>" aria-label="Video player"><span id="gc-page-media-title" hidden><?=gv_e($mediaTitle??gv_title($details))?></span><video id="video" controls playsinline webkit-playsinline preload="auto" referrerpolicy="no-referrer"<?php if(($poster=gv_image($details['backdrop_path']??null,'w1280'))!==''):?> poster="<?=gv_e($poster)?>"<?php endif;?>></video>
 <div id="gc-embed-ui" class="gc-embed-ui" hidden>
     <div class="gc-embed-brand">
         <a class="gc-return" aria-label="Back to title" href="<?=$nativeRoute?gv_link(count($nativeVideos)>1?$nativeTarget:$nativeBack):gv_link(['view'=>'title','type'=>$type,'id'=>$id,'season'=>$season,'episode'=>$episode])?>"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M15 5 8 12l7 7"/></svg></a>
-        <?php if($site==='GameChanger OTT'):?>
-        <svg xmlns="http://www.w3.org/2000/svg" class="gc-premium-lockup" viewBox="0 0 430 82" role="img" aria-label="GameChanger OTT" preserveAspectRatio="xMinYMid meet">
-<title>GameChanger OTT</title>
-<defs>
- <linearGradient id="gc-metal-face" x1="0" y1="15" x2="0" y2="44" gradientUnits="userSpaceOnUse">
-  <stop offset="0" stop-color="#fff"/><stop offset=".29" stop-color="#f3f4fb"/><stop offset=".49" stop-color="#c0c4d6"/><stop offset=".53" stop-color="#e1e3ee"/><stop offset="1" stop-color="#a7aaba"/>
- </linearGradient>
- <linearGradient id="gc-metal-edge" x1="0" y1="14" x2="0" y2="45" gradientUnits="userSpaceOnUse">
-  <stop stop-color="#fff"/><stop offset=".5" stop-color="#dee3f0"/><stop offset="1" stop-color="#79788f"/>
- </linearGradient>
- <linearGradient id="gc-purple-left" x1="8" y1="8" x2="26" y2="77" gradientUnits="userSpaceOnUse">
-  <stop stop-color="#f4d9ff"/><stop offset=".25" stop-color="#c98aff"/><stop offset=".63" stop-color="#8f3cfa"/><stop offset="1" stop-color="#6f2bdf"/>
- </linearGradient>
- <linearGradient id="gc-purple-top" x1="12" y1="6" x2="75" y2="42" gradientUnits="userSpaceOnUse">
-  <stop stop-color="#f3d6ff"/><stop offset=".35" stop-color="#bb69ff"/><stop offset="1" stop-color="#7633d5"/>
- </linearGradient>
- <linearGradient id="gc-purple-bottom" x1="75" y1="41" x2="13" y2="74" gradientUnits="userSpaceOnUse">
-  <stop stop-color="#b765ff"/><stop offset=".44" stop-color="#8a36ed"/><stop offset="1" stop-color="#3d1b82"/>
- </linearGradient>
- <linearGradient id="gc-purple-rim" x1="12" y1="7" x2="68" y2="58" gradientUnits="userSpaceOnUse">
-  <stop stop-color="#f5ddff"/><stop offset=".42" stop-color="#bb72ff"/><stop offset="1" stop-color="#6d31cd"/>
- </linearGradient>
- <linearGradient id="gc-ott-face" x1="0" y1="55" x2="0" y2="68" gradientUnits="userSpaceOnUse"><stop stop-color="#f0eaff"/><stop offset="1" stop-color="#b7abc9"/></linearGradient>
- <linearGradient id="gc-brand-rule"><stop stop-color="#a959f3" stop-opacity=".75"/><stop offset=".62" stop-color="#cda6f3" stop-opacity=".3"/><stop offset="1" stop-color="#cda6f3" stop-opacity="0"/></linearGradient>
-</defs>
-<!-- Three independently shaded faces form a continuous faceted play emblem. -->
-<path d="M11 10 76 44 11 80Z M25 29V58L52 44Z" fill="#190b39" fill-rule="evenodd" transform="translate(1 1)"/>
-<path d="M11 5 23 23 23 55 11 75Z" fill="url(#gc-purple-left)"/>
-<path d="M11 5 78 41 55 41 23 23Z" fill="url(#gc-purple-top)"/>
-<path d="M78 41 11 75 23 55 55 41Z" fill="url(#gc-purple-bottom)"/>
-<path d="M11 5 78 41 11 75Z M23 23V55L55 41Z" fill="none" stroke="url(#gc-purple-rim)" stroke-width="1.2" stroke-linejoin="round"/>
-<path d="M13 8 74 41M13 72V9M25 26 54 41" fill="none" stroke="#f5ddff" stroke-opacity=".47" stroke-width=".8" stroke-linecap="round"/>
-<path d="M102.54 44Q99.6 44 97.21 42.71Q94.82 41.41 93.41 38.92Q92 36.43 92 32.85V26.15Q92 20.78 95.11 17.89Q98.21 15 103.53 15Q108.8 15 111.68 17.73Q114.56 20.46 114.56 25.12V25.28H109.25V24.96Q109.25 23.48 108.61 22.29Q107.98 21.09 106.71 20.4Q105.45 19.7 103.53 19.7Q100.66 19.7 99.03 21.41Q97.39 23.13 97.39 26.07V32.93Q97.39 35.83 99.03 37.61Q100.66 39.38 103.61 39.38Q106.55 39.38 107.9 37.87Q109.25 36.35 109.25 34.04V33.64H102.46V29.18H114.56V43.44H109.57V40.77H108.84Q108.55 41.45 107.92 42.21Q107.29 42.96 106.02 43.48Q104.75 44 102.54 44ZM121.67 43.44 129.19 15.56H138.59L146.11 43.44H140.55L139 37.31H128.78L127.23 43.44ZM130.05 32.45H137.73L134.26 18.86H133.52ZM153.47 43.44V15.56H163.48L168.43 39.86H169.16L174.11 15.56H184.12V43.44H178.89V19.42H178.15L173.25 43.44H164.34L159.43 19.42H158.7V43.44ZM193.44 43.44V15.56H211.83V20.34H198.83V26.99H210.69V31.77H198.83V38.66H212.07V43.44ZM230.87 44Q225.56 44 222.46 41.11Q219.35 38.22 219.35 32.85V26.15Q219.35 20.78 222.46 17.89Q225.56 15 230.87 15Q236.15 15 239.03 17.81Q241.91 20.62 241.91 25.52V25.76H236.6V25.36Q236.6 22.89 235.19 21.29Q233.78 19.7 230.87 19.7Q228.01 19.7 226.38 21.41Q224.74 23.13 224.74 26.07V32.93Q224.74 35.83 226.38 37.57Q228.01 39.3 230.87 39.3Q233.78 39.3 235.19 37.69Q236.6 36.07 236.6 33.64V32.93H241.91V33.48Q241.91 38.38 239.03 41.19Q236.15 44 230.87 44ZM250.25 43.44V15.56H255.64V27.07H266.27V15.56H271.66V43.44H266.27V31.85H255.64V43.44ZM279.02 43.44 286.54 15.56H295.94L303.46 43.44H297.9L296.35 37.31H286.13L284.58 43.44ZM287.4 32.45H295.08L291.61 18.86H290.87ZM310.82 43.44V15.56H321.07L326.75 39.86H327.49V15.56H332.8V43.44H322.55L316.86 19.14H316.13V43.44ZM352.01 44Q349.07 44 346.68 42.71Q344.29 41.41 342.88 38.92Q341.47 36.43 341.47 32.85V26.15Q341.47 20.78 344.57 17.89Q347.68 15 352.99 15Q358.27 15 361.15 17.73Q364.03 20.46 364.03 25.12V25.28H358.71V24.96Q358.71 23.48 358.08 22.29Q357.45 21.09 356.18 20.4Q354.91 19.7 352.99 19.7Q350.13 19.7 348.5 21.41Q346.86 23.13 346.86 26.07V32.93Q346.86 35.83 348.5 37.61Q350.13 39.38 353.07 39.38Q356.02 39.38 357.37 37.87Q358.71 36.35 358.71 34.04V33.64H351.93V29.18H364.03V43.44H359.04V40.77H358.31Q358.02 41.45 357.39 42.21Q356.75 42.96 355.49 43.48Q354.22 44 352.01 44ZM373.1 43.44V15.56H391.49V20.34H378.5V26.99H390.35V31.77H378.5V38.66H391.74V43.44ZM399.67 43.44V15.56H412.09Q414.79 15.56 416.79 16.47Q418.79 17.39 419.9 19.06Q421 20.74 421 23.01V23.48Q421 25.99 419.77 27.55Q418.55 29.1 416.75 29.82V30.54Q418.38 30.62 419.28 31.63Q420.18 32.65 420.18 34.32V43.44H414.79V35.08Q414.79 34.12 414.28 33.52Q413.77 32.93 412.58 32.93H405.06V43.44ZM405.06 28.15H411.52Q413.44 28.15 414.52 27.13Q415.61 26.11 415.61 24.44V24.04Q415.61 22.37 414.54 21.35Q413.48 20.34 411.52 20.34H405.06Z" fill="#191a2b" stroke="#101121" stroke-width="1.35" transform="translate(0 1.6)"/>
-<path d="M102.54 44Q99.6 44 97.21 42.71Q94.82 41.41 93.41 38.92Q92 36.43 92 32.85V26.15Q92 20.78 95.11 17.89Q98.21 15 103.53 15Q108.8 15 111.68 17.73Q114.56 20.46 114.56 25.12V25.28H109.25V24.96Q109.25 23.48 108.61 22.29Q107.98 21.09 106.71 20.4Q105.45 19.7 103.53 19.7Q100.66 19.7 99.03 21.41Q97.39 23.13 97.39 26.07V32.93Q97.39 35.83 99.03 37.61Q100.66 39.38 103.61 39.38Q106.55 39.38 107.9 37.87Q109.25 36.35 109.25 34.04V33.64H102.46V29.18H114.56V43.44H109.57V40.77H108.84Q108.55 41.45 107.92 42.21Q107.29 42.96 106.02 43.48Q104.75 44 102.54 44ZM121.67 43.44 129.19 15.56H138.59L146.11 43.44H140.55L139 37.31H128.78L127.23 43.44ZM130.05 32.45H137.73L134.26 18.86H133.52ZM153.47 43.44V15.56H163.48L168.43 39.86H169.16L174.11 15.56H184.12V43.44H178.89V19.42H178.15L173.25 43.44H164.34L159.43 19.42H158.7V43.44ZM193.44 43.44V15.56H211.83V20.34H198.83V26.99H210.69V31.77H198.83V38.66H212.07V43.44ZM230.87 44Q225.56 44 222.46 41.11Q219.35 38.22 219.35 32.85V26.15Q219.35 20.78 222.46 17.89Q225.56 15 230.87 15Q236.15 15 239.03 17.81Q241.91 20.62 241.91 25.52V25.76H236.6V25.36Q236.6 22.89 235.19 21.29Q233.78 19.7 230.87 19.7Q228.01 19.7 226.38 21.41Q224.74 23.13 224.74 26.07V32.93Q224.74 35.83 226.38 37.57Q228.01 39.3 230.87 39.3Q233.78 39.3 235.19 37.69Q236.6 36.07 236.6 33.64V32.93H241.91V33.48Q241.91 38.38 239.03 41.19Q236.15 44 230.87 44ZM250.25 43.44V15.56H255.64V27.07H266.27V15.56H271.66V43.44H266.27V31.85H255.64V43.44ZM279.02 43.44 286.54 15.56H295.94L303.46 43.44H297.9L296.35 37.31H286.13L284.58 43.44ZM287.4 32.45H295.08L291.61 18.86H290.87ZM310.82 43.44V15.56H321.07L326.75 39.86H327.49V15.56H332.8V43.44H322.55L316.86 19.14H316.13V43.44ZM352.01 44Q349.07 44 346.68 42.71Q344.29 41.41 342.88 38.92Q341.47 36.43 341.47 32.85V26.15Q341.47 20.78 344.57 17.89Q347.68 15 352.99 15Q358.27 15 361.15 17.73Q364.03 20.46 364.03 25.12V25.28H358.71V24.96Q358.71 23.48 358.08 22.29Q357.45 21.09 356.18 20.4Q354.91 19.7 352.99 19.7Q350.13 19.7 348.5 21.41Q346.86 23.13 346.86 26.07V32.93Q346.86 35.83 348.5 37.61Q350.13 39.38 353.07 39.38Q356.02 39.38 357.37 37.87Q358.71 36.35 358.71 34.04V33.64H351.93V29.18H364.03V43.44H359.04V40.77H358.31Q358.02 41.45 357.39 42.21Q356.75 42.96 355.49 43.48Q354.22 44 352.01 44ZM373.1 43.44V15.56H391.49V20.34H378.5V26.99H390.35V31.77H378.5V38.66H391.74V43.44ZM399.67 43.44V15.56H412.09Q414.79 15.56 416.79 16.47Q418.79 17.39 419.9 19.06Q421 20.74 421 23.01V23.48Q421 25.99 419.77 27.55Q418.55 29.1 416.75 29.82V30.54Q418.38 30.62 419.28 31.63Q420.18 32.65 420.18 34.32V43.44H414.79V35.08Q414.79 34.12 414.28 33.52Q413.77 32.93 412.58 32.93H405.06V43.44ZM405.06 28.15H411.52Q413.44 28.15 414.52 27.13Q415.61 26.11 415.61 24.44V24.04Q415.61 22.37 414.54 21.35Q413.48 20.34 411.52 20.34H405.06Z" fill="url(#gc-metal-face)" stroke="url(#gc-metal-edge)" stroke-width=".37" stroke-linejoin="round"/>
-<path d="M101.28 68Q97.96 68 95.98 66.71Q94 65.41 94 62.93V60.07Q94 57.59 95.98 56.29Q97.96 55 101.28 55Q104.62 55 106.6 56.29Q108.58 57.59 108.58 60.07V62.93Q108.58 65.41 106.6 66.71Q104.62 68 101.28 68ZM101.28 66.66Q103.69 66.66 105.02 65.69Q106.35 64.71 106.35 62.98V60.02Q106.35 58.29 105.02 57.31Q103.69 56.34 101.28 56.34Q98.89 56.34 97.56 57.31Q96.23 58.29 96.23 60.02V62.98Q96.23 64.71 97.56 65.69Q98.89 66.66 101.28 66.66ZM128.02 67.75V56.61H122.05V55.25H136.23V56.61H130.25V67.75ZM154.79 67.75V56.61H148.82V55.25H163V56.61H157.02V67.75Z" fill="url(#gc-ott-face)"/>
-<path d="M179 62H419" fill="none" stroke="url(#gc-brand-rule)" stroke-width="1.4"/>
-</svg>
-        <?php else:?><span class="gc-logo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M4 2.5 21 12 4 21.5Z"/></svg></span><span class="gc-word"><?=gv_e($site)?></span><?php endif;?>
+        <?php gv_brand_logo($site,true);?>
         <time id="gc-embed-clock"></time>
     </div>
     <div id="gc-transport" hidden>
@@ -3916,6 +4290,7 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
         <div class="gc-embed-row">
             <button type="button" id="gc-embed-mute" title="Mute" aria-label="Mute"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M3 9h4l5-4v14l-5-4H3Z"/><path class="sound" d="M15.5 8a6 6 0 0 1 0 8M18.5 5a10 10 0 0 1 0 14"/><path class="silent" d="m16 10 5 5m0-5-5 5"/></svg></button>
             <input type="range" id="gc-embed-volume" class="gc-embed-volume" min="0" max="1" step=".05" value="1" aria-label="Volume">
+            <?php if($liveChannel):?><span class="gc-live-label">LIVE</span><?php endif;?>
             <span class="gc-embed-time" id="gc-embed-time">0:00 / 0:00</span>
             <span class="gc-embed-spacer"></span>
             <button type="button" id="gc-embed-source-button" class="gc-embed-track-button" title="Change source language" aria-label="Change source language" aria-expanded="false" aria-controls="gc-embed-settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><ellipse cx="12" cy="12" rx="4" ry="9.5"/><path d="M3 9h18M3 15h18"/></svg></button>
@@ -3942,7 +4317,7 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
     <?php if(!$playerOnly)$playerControls();?><p class="muted small" id="player-status" data-silent="<?=$playerOnly?'1':'0'?>" role="status" aria-live="polite">Selecting English-first compatible source…</p>
     </section>
     <div class="standalone-source-data" hidden aria-hidden="true"><?php if($playerOnly)$playerControls();?>
-        <?php foreach($streams as $source):?><button type="button" class="btn secondary play-source" data-hdr="<?=preg_match('/\bHDR(?:10)?\b/i',($source['label']??'').' '.($source['detail']??''))?1:0?>" data-url="<?=gv_e($source['url'])?>" data-playback-url="<?=gv_e($source['playbackUrl']??$source['url'])?>" data-external-url="<?=gv_e($source['externalUrl']??'')?>" data-download-url="<?=gv_e($source['downloadUrl']??'')?>" data-external-error="<?=gv_e($source['externalError']??'')?>" data-direct-allowed="<?=!empty($source['directAllowed'])?'1':'0'?>" data-mime="<?=gv_e($source['mime']??'')?>" data-language="<?=gv_e($source['language']??'Unknown')?>" data-provider-id="<?=(int)($source['providerId']??0)?>" data-match-status="<?=gv_e($source['matchStatus']??'native')?>" data-provider-name="<?=gv_e(gv_text(preg_replace('~https?://\S+~i','[URL hidden]',(string)($source['provider']??''))??'',80))?>" data-source-fingerprint="<?=gv_e(substr(hash('sha256',(string)$source['url']),0,12))?>" aria-pressed="false">Play</button><?php endforeach;?>
+        <?php foreach($streams as $source):?><button type="button" class="btn secondary play-source" data-captions="<?=gv_e(json_encode($source['captions']??null,JSON_INVALID_UTF8_SUBSTITUTE))?>" data-hdr="<?=preg_match('/\bHDR(?:10)?\b/i',($source['label']??'').' '.($source['detail']??''))?1:0?>" data-url="<?=gv_e($source['url'])?>" data-playback-url="<?=gv_e($source['playbackUrl']??$source['url'])?>" data-external-url="<?=gv_e($source['externalUrl']??'')?>" data-download-url="<?=gv_e($source['downloadUrl']??'')?>" data-external-error="<?=gv_e($source['externalError']??'')?>" data-direct-allowed="<?=!empty($source['directAllowed'])?'1':'0'?>" data-mime="<?=gv_e($source['mime']??'')?>" data-language="<?=gv_e($source['language']??'Unknown')?>" data-provider-id="<?=(int)($source['providerId']??0)?>" data-match-status="<?=gv_e($source['matchStatus']??'native')?>" data-provider-name="<?=gv_e(gv_text(preg_replace('~https?://\S+~i','[URL hidden]',(string)($source['provider']??''))??'',80))?>" data-source-fingerprint="<?=gv_e(substr(hash('sha256',(string)$source['url']),0,12))?>" aria-pressed="false">Play</button><?php endforeach;?>
     </div>
     <?php if(!$playerOnly)$recommendationPanel();?></div>
     <?php elseif(!$error):?>
@@ -3978,6 +4353,7 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
     function write(entries){try{localStorage.setItem(store,JSON.stringify(entries.slice(0,60)))}catch{}}
     if(frame){
         const video=document.getElementById('video'),d=frame.dataset;
+        if(d.live==='1')return;
         const saved=read().find(x=>x.key===d.key);
         if(saved&&new URL(location.href).searchParams.get('resume')==='1')frame.dataset.start=String(saved.seconds);
         let stamp=0,engaged=false;
@@ -4008,7 +4384,7 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
             try{
                 const url=new URL(x.url,location.origin),q=url.searchParams;
                 if(url.origin!==location.origin||url.pathname!==base.pathname||q.get('view')!=='watch')return false;
-                if(q.has('addon'))return enabled.includes(q.get('addon'))&&['movie','series','tv'].includes(q.get('native_type'));
+                if(q.has('addon'))return enabled.includes(q.get('addon'))&&['movie','series'].includes(q.get('native_type'));
                 return ['movie','tv'].includes(q.get('type'));
             }catch{return false}
         });
@@ -4172,6 +4548,7 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
     // The HTML and controls are already mounted. One discovery request streams
     // metadata and source batches; no second provider search or page reload.
     const lookupFrame=document.getElementById('gc-player-frame');
+    const isLive=lookupFrame?.dataset.live==='1';
     const lookupURL=lookupFrame?.dataset.sourceUrl||'';
     let discoveryPending=!!lookupURL,lookupController=null,lookupRun=0;
     let lookupFatalError=false,fallbackStarted=false,everPlayed=false,starterTimer=null,discoveryWatchdog=null;
@@ -4231,7 +4608,7 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
                 sourceKeys.delete(discard.dataset.url);buttons.splice(buttons.indexOf(discard),1);discard.remove();
             }
             const b=document.createElement('button');b.type='button';b.className='btn secondary play-source';b.textContent='Play';b.setAttribute('aria-pressed','false');
-            Object.assign(b.dataset,{url:s.url,playbackUrl:s.playbackUrl||s.url,externalUrl:s.externalUrl||'',downloadUrl:s.downloadUrl||'',externalError:s.externalError||'',directAllowed:s.directAllowed?'1':'0',mime:s.mime||'',language:s.language||'Unknown',hdr:s.hdr?'1':'0',early:s.early?'1':'0',providerId:String(s.providerId||0),matchStatus:['matched','unverified','native'].includes(s.matchStatus)?s.matchStatus:'unverified',providerName:String(s.providerName||'').slice(0,80),sourceFingerprint:String(s.sourceFingerprint||'').slice(0,12)});
+            Object.assign(b.dataset,{captions:JSON.stringify(s.captions||null),url:s.url,playbackUrl:s.playbackUrl||s.url,externalUrl:s.externalUrl||'',downloadUrl:s.downloadUrl||'',externalError:s.externalError||'',directAllowed:s.directAllowed?'1':'0',mime:s.mime||'',language:s.language||'Unknown',hdr:s.hdr?'1':'0',early:s.early?'1':'0',providerId:String(s.providerId||0),matchStatus:['matched','unverified','native'].includes(s.matchStatus)?s.matchStatus:'unverified',providerName:String(s.providerName||'').slice(0,80),sourceFingerprint:String(s.sourceFingerprint||'').slice(0,12)});
             b.addEventListener('click',()=>void open(b,rememberPosition(),true));
             document.querySelector('.standalone-source-data')?.append(b);
             buttons.push(b);sourceKeys.set(s.url,b);added.push(b);
@@ -4296,7 +4673,7 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
         const best=preferredSource(buttons);if(!best)return;
         if(rememberedSource()?.fingerprint===best.dataset.sourceFingerprint){startDiscovered(best);return;}
         const unverified=best.dataset.matchStatus==='unverified';
-        if(!unverified&&best.dataset.early==='1'){startDiscovered(best);return;}
+        if(isLive||(!unverified&&best.dataset.early==='1')){startDiscovered(best);return;}
         const english=String(best.dataset.language).includes('English'),unknown=best.dataset.language==='Unknown';
         const native=best.dataset.matchStatus==='native';
         if((unverified||native)&&!english&&!unknown)return; // retain foreign-only fallbacks until completion
@@ -4395,6 +4772,49 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
         const uiSpeed=el('speed'),sourceButton=el('source-button'),audioButton=el('audio-button'),captionsButton=el('captions-button'),paneTitle=el('settings-title'),speedRow=el('speed-row');
         let hideTimer=null,mode='loading',backend=null,backendType='native',scrubbing=false,lastPointer='mouse';
         let selectedQuality='auto',captionDisabled=true,captionWanted=null,paneMode='all',audioChosen=false;
+        let providerFiles=[],providerTrack=null,providerChoice='',listRequest=null,fileRequest=null;
+        function clearProviderTrack(){
+            fileRequest?.abort();fileRequest=null;providerChoice='';
+            const old=providerTrack;providerTrack=null;
+            if(old){old.track.mode='disabled';old.remove();URL.revokeObjectURL(old.src);}
+        }
+        function clearProvider(){
+            listRequest?.abort();listRequest=null;providerFiles=[];clearProviderTrack();
+        }
+        async function loadCaptions(raw){
+            clearProvider();
+            if(!raw)return;
+            try{
+                const data=JSON.parse(raw);if(!data)return;
+                providerFiles=data.files||[];refreshTracks();
+                if(!data.list)return;
+                const request=listRequest=new AbortController();
+                const response=await fetch(data.list,{signal:request.signal});
+                if(!response.ok)return;
+                const more=await response.json();
+                if(request!==listRequest||!Array.isArray(more))return;
+                for(const file of more)if(!providerFiles.some(f=>f.id===file.id))providerFiles.push(file);
+                refreshTracks();
+            }catch{}
+        }
+        async function showProviderTrack(choice){
+            const file=providerFiles[Number(choice.slice(2))];if(!file)return;
+            const request=fileRequest=new AbortController();providerChoice=choice;
+            function fail(){
+                if(request!==fileRequest)return;
+                clearProviderTrack();refreshTracks();setStatus('Could not load this subtitle track.',false);
+            }
+            try{
+                const response=await fetch(file.url,{signal:request.signal});
+                if(!response.ok)throw Error();
+                const text=subtitleVtt(await response.text());if(request!==fileRequest)return;
+                const track=providerTrack=document.createElement('track');
+                track.kind='subtitles';track.label=file.label;
+                track.src=URL.createObjectURL(new Blob([text],{type:'text/vtt'}));
+                track.addEventListener('error',fail,{once:true});
+                video.append(track);track.track.mode='showing';refreshTracks();
+            }catch{fail();}
+        }
         let localSubtitle=null,localSubtitleURL=null,subtitleGeneration=0;
         let castReady=false,castPending=false,castContext=null,remotePlayer=null,remoteController=null,castSource=null,castSession=null,castContentId='',castPosition=0,castDuration=0,castPaused=false,castDevice='TV',castLoaded=false,castFinished=false,castPoll=null,castAcceptedAt=0;
         const castButton=el('cast'),castState=el('cast-state');
@@ -4441,6 +4861,7 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
             if(document.fullscreenElement||document.webkitFullscreenElement){event.preventDefault();void toggleFullscreen();}
         });
         function updateProgress(){
+            if(isLive){progress.disabled=true;return;}
             const duration=mediaDuration(),position=mediaPosition(),valid=Number.isFinite(duration)&&duration>0;
             progress.disabled=!valid||(remoteMode()&&!remotePlayer.canSeek);
             if(!scrubbing)progress.value=valid?Math.round(position/duration*1000):0;
@@ -4528,7 +4949,7 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
             if(remoteMode()){if(remotePlayer.canPause)remoteController.playOrPause();showChrome();return;}
             if(castHandoff)return;
             if(mode==='failed'){retry.click();return;}
-            if(video.paused||video.ended){if(video.ended)try{video.currentTime=0;}catch{} void tryPlay(run,true);}
+            if(video.paused||video.ended){if(video.ended&&!isLive)try{video.currentTime=0;}catch{} void tryPlay(run,true);}
             else video.pause();
             showChrome();
         }
@@ -4629,7 +5050,7 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
                     const en=audio.findIndex(englishTrack);
                     if(!audioChosen&&en>=0){if(ai===en)audioChosen=true;else try{if(selectAudio(en))a=String(en);}catch{audioChosen=false;}}
                     if(captionDisabled){if(h.subtitleDisplay)h.subtitleDisplay=false;if(h.subtitleTrack>=0)h.subtitleTrack=-1;}
-                    const embedded=readTracks(()=>video.textTracks).filter(t=>t.kind==='captions'||(t.kind==='subtitles'&&!sub.some(x=>sameTextTrack(x,t))));
+                    const embedded=readTracks(()=>video.textTracks).filter(t=>t!==providerTrack?.track).filter(t=>t.kind==='captions'||(t.kind==='subtitles'&&!sub.some(x=>sameTextTrack(x,t))));
                     if(captionDisabled)embedded.forEach(t=>{if(t.mode==='showing')t.mode='hidden';});
                     if(sub.length||embedded.length){
                         captions=[['off','Off'],...trackItems(sub,'h:'),...trackItems(embedded,'e:')];
@@ -4678,12 +5099,23 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
                 chooseC=v=>{if(v==='local'){priorChoose('off');captionDisabled=false;track.mode='showing';}else{track.mode='hidden';priorChoose(v);}};
             }
             if(!captions.length){
-                const sub=readTracks(()=>video.textTracks).filter(t=>t.kind==='subtitles'||t.kind==='captions');
+                const sub=readTracks(()=>video.textTracks).filter(t=>t!==providerTrack?.track).filter(t=>t.kind==='subtitles'||t.kind==='captions');
                 if(captionDisabled)sub.forEach(t=>{if(t.mode==='showing')t.mode='hidden';});
                 if(sub.length){
                     captions=[['off','Off'],...trackItems(sub)];const i=sub.findIndex(t=>t.mode==='showing');c=i<0?'off':String(i);
                     chooseC=v=>{captionDisabled=v==='off';sub.forEach((t,i)=>{const mode=!captionDisabled&&i===Number(v)?'showing':'hidden';if(t.mode!==mode)t.mode=mode;});};
                 }
+            }
+            if(providerFiles.length){
+                const prior=chooseC;
+                if(!captions.length)captions=[['off','Off']];
+                providerFiles.forEach((file,i)=>captions.push(['p:'+i,trackLabel({lang:file.label},i)+' · Add-on '+(i+1)]));
+                if(providerChoice)c=providerChoice;
+                chooseC=v=>{
+                    clearProviderTrack();
+                    if(!v.startsWith('p:')){prior(v);return;}
+                    prior('off');captionDisabled=true;void showProviderTrack(v);
+                };
             }
             if(!audios.length){audios=[['default','Default audio (no alternate tracks exposed)']];a='default';chooseA=()=>{};}
             if(!captions.length){captions=[['off','No subtitles available']];c='off';}
@@ -4989,14 +5421,14 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
                 const mediaRoute=castMedia();
                 source=current;position=Number(video.currentTime)||rememberPosition();wasPaused=video.paused;
                 const media=new window.chrome.cast.media.MediaInfo(mediaRoute.url,mediaRoute.mime);
-                media.streamType=window.chrome.cast.media.StreamType.BUFFERED;
+                media.streamType=isLive?window.chrome.cast.media.StreamType.LIVE:window.chrome.cast.media.StreamType.BUFFERED;
                 if(window.chrome.cast.media.GenericMediaMetadata){
                     media.metadata=new window.chrome.cast.media.GenericMediaMetadata();
                     media.metadata.title=externalPageTitle();
                     const poster=document.querySelector('.gc-now-poster')?.src;
                     if(poster&&poster.startsWith('https://')&&window.chrome.cast.Image)media.metadata.images=[new window.chrome.cast.Image(poster)];
                 }
-                const request=new window.chrome.cast.media.LoadRequest(media);request.currentTime=position;request.autoplay=true;
+                const request=new window.chrome.cast.media.LoadRequest(media);if(!isLive)request.currentTime=position;request.autoplay=true;
                 castHandoff=loading=true;video.pause();
                 await session.loadMedia(request);
                 if(castContext.getCurrentSession()!==session)throw Error('The television disconnected before playback started.');
@@ -5046,7 +5478,7 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
         // Pointer activation should not retain focus and prevent mouse idle hide.
         ui.addEventListener('click',event=>{if(event.detail>0&&event.target.closest('button,a'))event.target.closest('button,a').blur();});
         ui.classList.add('gc-busy');video.controls=false;ui.hidden=false;frame.classList.add('gc-embed-ready');updateButtons();updateProgress();refreshTracks();showChrome();
-        return {setStatus,setBackend,refreshTracks,setSource:refreshSources,seekRemote(delta){if(!remoteMode())return false;castSeek(castPosition+delta);return true;},clear(){clearTimeout(hideTimer);backend=null;}};
+        return {loadCaptions,setStatus,setBackend,refreshTracks,setSource:refreshSources,seekRemote(delta){if(!remoteMode())return false;castSeek(castPosition+delta);return true;},clear(){clearProvider();clearTimeout(hideTimer);backend=null;}};
     }
     const embedUI=setupEmbedControls();
     function report(message,terminal=false){
@@ -5165,6 +5597,7 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
         started=false;failure=false;resetting=false;
     }
     function rememberPosition(){
+        if(isLive)return 0;
         if(Number.isFinite(video.currentTime)&&video.currentTime>0&&started)lastPosition=video.currentTime;
         return Math.max(0,lastPosition,resumeAt);
     }
@@ -5232,7 +5665,19 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
         try{await video.play();}
         catch(e){
             if(id!==run||failure)return;
-            if(e?.name==='NotAllowedError'){clearTimeout(timer);timer=null;report('Ready — press Play in the video player.');}
+            if(e?.name==='NotAllowedError'){
+                // Mobile browsers may permit muted autoplay but block audible autoplay.
+                if(!manual&&!video.muted){
+                    video.muted=true;
+                    try{await video.play();return;}
+                    catch(fallback){
+                        if(id!==run||failure)return;
+                        if(fallback?.name==='NotSupportedError'){if(!tryOpaqueHls(id))fail('This browser cannot open the selected source.',id);return;}
+                        if(fallback?.name==='AbortError')return;
+                    }
+                }
+                clearTimeout(timer);timer=null;report('Ready — press Play in the video player.');
+            }
             else if(e?.name==='NotSupportedError'){if(!tryOpaqueHls(id))fail('This browser cannot open the selected source.',id);}
             else if(e?.name!=='AbortError')report('Press Play or wait for the selected source to load.');
         }
@@ -5246,9 +5691,9 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
         if(!button||button.dataset.runtimeRejected==='1')return;
         const id=++run;reset();current=button;holdPlayback=startPaused;
         if(lookupFrame)lookupFrame.dataset.gcRuntimeRejected='0';
-        embedUI?.setSource();
+        embedUI?.setSource();void embedUI?.loadCaptions(button.dataset.captions);
         if(newCycle){attempted=new Set();routeTried=new Set();}attempted.add(button);
-        resumeAt=Math.max(0,Number(position)||0);lastPosition=resumeAt;
+        resumeAt=isLive?0:Math.max(0,Number(position)||0);lastPosition=resumeAt;
         buttons.forEach(b=>{b.classList.toggle('secondary',b!==button);b.setAttribute('aria-pressed',String(b===button));});
         retry.disabled=false;back.disabled=false;forward.disabled=false;
         let sourceUrl,url;
@@ -5309,7 +5754,8 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
                 if(!Hls.isSupported()){if(video.canPlayType('application/vnd.apple.mpegurl')||video.canPlayType('application/x-mpegURL')){connectNative(active,id);return;}throw new Error('This browser does not support HLS media extensions.');}
                 const h=new Hls({
                     enableWorker:true,enableSoftwareAES:true,lowLatencyMode:false,enableCEA708Captions:true,enableWebVTT:true,renderTextTracksNatively:true,
-                    backBufferLength:30,maxBufferLength:60,maxMaxBufferLength:120,maxBufferHole:0.5,
+                    backBufferLength:isLive?10:30,maxBufferLength:isLive?18:60,maxMaxBufferLength:isLive?36:120,
+                    ...(isLive?{liveSyncDurationCount:3,liveMaxLatencyDurationCount:7}:{} ),maxBufferHole:0.5,
                     appendErrorMaxRetry:3,nudgeMaxRetry:5,manifestLoadingTimeOut:directRoute?18000:85000,manifestLoadingMaxRetry:1,
                     fragLoadPolicy:{default:{maxTimeToFirstByteMs:10000,maxLoadTimeMs:30000,
                         timeoutRetry:{maxNumRetry:2,retryDelayMs:500,maxRetryDelayMs:15000},
@@ -5340,7 +5786,7 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
             if(engine==='ts'||engine==='flv'){
                 const mpegts=await library('ts');if(id!==run)return;
                 if(!mpegts.isSupported())throw new Error('This browser does not support transport-stream media extensions.');
-                const player=mpegts.createPlayer({type:engine==='flv'?'flv':'mpegts',isLive:false,url:active},{enableWorker:false});
+                const player=mpegts.createPlayer({type:engine==='flv'?'flv':'mpegts',isLive,url:active},{enableWorker:false});
                 destroy=()=>{try{player.unload();}catch{}try{player.detachMediaElement();}catch{}player.destroy();};
                 player.on(mpegts.Events.ERROR,(type,detail)=>fail('Transport-stream playback failed ('+shortCode(type)+' / '+shortCode(detail)+'). Check gateway access and codec support.',id));
                 player.attachMediaElement(video);player.load();void tryPlay(id);return;
@@ -5364,6 +5810,7 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
     });
     engineSelect.addEventListener('change',()=>{if(current)void open(current,rememberPosition(),true);});
     function seek(delta){
+        if(isLive)return;
         if(embedUI?.seekRemote(delta)||castHandoff)return;
         if(!Number.isFinite(video.currentTime))return;
         try{
