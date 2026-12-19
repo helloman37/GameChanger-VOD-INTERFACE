@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-const GV_VERSION = '1.0.113';
+const GV_VERSION = '1.0.114';
 const GV_ADDON_BATCH_SIZE = 8;
 const GV_STREAM_TIMEOUT = 30;
 const GV_STREAM_BUDGET = 65;
@@ -181,6 +181,12 @@ function gv_db(string $dbPath): PDO {
     $db->exec('PRAGMA busy_timeout=5000');
     $db->exec('PRAGMA foreign_keys=ON');
     $db->exec('CREATE TABLE IF NOT EXISTS catalog_diagnostics (ref TEXT PRIMARY KEY, created INTEGER NOT NULL, addon_id INTEGER NOT NULL, catalog TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL, location TEXT NOT NULL)');
+    $db->exec("CREATE TABLE IF NOT EXISTS customers (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE COLLATE NOCASE,display TEXT NOT NULL,pass TEXT NOT NULL,
+        status TEXT NOT NULL,devices INTEGER NOT NULL,adfree INTEGER NOT NULL,download TEXT NOT NULL,cast TEXT NOT NULL,last_login INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS customer_sessions(sid TEXT PRIMARY KEY,uid INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,seen INTEGER NOT NULL,agent TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS customer_seen ON customer_sessions(uid,seen);
+        CREATE TABLE IF NOT EXISTS customer_items(uid INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,kind TEXT NOT NULL,item TEXT NOT NULL,body TEXT NOT NULL,stamp INTEGER NOT NULL,PRIMARY KEY(uid,kind,item))");
     $db->exec('CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL)');
     $db->exec('CREATE TABLE IF NOT EXISTS addons (
         id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, manifest_enc TEXT NOT NULL,
@@ -945,7 +951,7 @@ function gv_media_shared_cookies(mixed $share): array {
 }
 function gv_media_ticket(string $url,string $mime,array $proxyHeaders,array $cookies,int $expires,string $key,bool $external=false,string $mediaTitle=''): string {
     gv_url_parts($url,null);
-    $payload=['v'=>1,'u'=>$url,'m'=>gv_text($mime,100),'h'=>$proxyHeaders['request']??[],'r'=>$proxyHeaders['response']??[],'c'=>gv_media_cookie_lines($cookies),'e'=>$expires,'s'=>hash('sha256',session_id()),'x'=>$external,'t'=>gv_text($mediaTitle,240)];
+    $payload=['member'=>$GLOBALS['memberSid']??'','v'=>1,'u'=>$url,'m'=>gv_text($mime,100),'h'=>$proxyHeaders['request']??[],'r'=>$proxyHeaders['response']??[],'c'=>gv_media_cookie_lines($cookies),'e'=>$expires,'s'=>hash('sha256',session_id()),'x'=>$external,'t'=>gv_text($mediaTitle,240)];
     $json=json_encode($payload,JSON_THROW_ON_ERROR|JSON_UNESCAPED_SLASHES|JSON_INVALID_UTF8_SUBSTITUTE);
     $sealed=base64_decode(gv_seal($json,$key),true);if($sealed===false)throw new GvError('Unable to protect the media route.');
     $ticket=gv_b64url_encode($sealed);if(strlen($ticket)>7600)throw new GvError('The protected media route is too large.');
@@ -1107,6 +1113,14 @@ function gv_media_serve(string $key): never {
     if(!in_array($method,['GET','HEAD','OPTIONS'],true))gv_media_fail(405,'Method not allowed.');
     try{$payload=gv_media_ticket_open(gv_scalar($_GET['ticket']??'',8000),$key);}
     catch(Throwable $e){gv_media_fail(403,$e instanceof GvError?$e->getMessage():'Invalid media route.');}
+    global $db,$policy,$memberSid;
+    $issued=$payload['member']??'';
+    $owner=gc_member($db,$issued);
+    if(($issued!==''&&!$owner)||(!$owner&&$policy['access']!=='open'))gv_media_fail(403,'Sign in again.');
+    if(!defined('GV_STREAM_ENTRY')&&$issued!==$memberSid)gv_media_fail(403,'Playback session changed.');
+    if(($_GET['cast']??'')==='1'&&!gc_right($policy,$owner,'cast'))gv_media_fail(403,'Casting disabled.');
+    if(($_GET['download']??'')==='1'&&!gc_right($policy,$owner,'download'))gv_media_fail(403,'Downloads disabled.');
+    $memberSid=$issued;
     // Receivers have no PHP session. Permit credential-free cross-origin media
     // requests only for an already validated, independently authorized ticket.
     $castRequest=defined('GV_STREAM_ENTRY')&&($payload['x']??false)===true&&($_GET['cast']??'')==='1';
@@ -1612,7 +1626,7 @@ function gv_caption_request(PDO $db,string $key,string $ticket): array {
 function gv_watch_wire_sources(array $sources): array {
     $out=[];
     foreach($sources as $s){
-        $out[]=['captions'=>$s['captions']??null,'url'=>$s['url'],'playbackUrl'=>$s['playbackUrl']??$s['url'],'externalUrl'=>$s['externalUrl']??'','downloadUrl'=>$s['downloadUrl']??'','externalError'=>$s['externalError']??'','directAllowed'=>!empty($s['directAllowed']),'mime'=>$s['mime']??'','language'=>$s['language']??'Unknown','hdr'=>(bool)preg_match('/\bHDR(?:10)?\b/i',($s['label']??'').' '.($s['detail']??'')),'early'=>!empty($s['early']),'providerId'=>(int)($s['providerId']??0),'matchStatus'=>$s['matchStatus']??'native','providerName'=>gv_text(preg_replace('~https?://\S+~i','[URL hidden]',(string)($s['provider']??''))??'',80),'sourceFingerprint'=>substr(hash('sha256',($s['identity']??'').'|'.$s['url']),0,12)];
+        $out[]=['captions'=>$s['captions']??null,'url'=>$s['url'],'playbackUrl'=>$s['playbackUrl']??$s['url'],'externalUrl'=>$s['externalUrl']??'','downloadUrl'=>($GLOBALS['canDownload']??true)?($s['downloadUrl']??''):'','externalError'=>$s['externalError']??'','directAllowed'=>!empty($s['directAllowed']),'mime'=>$s['mime']??'','language'=>$s['language']??'Unknown','hdr'=>(bool)preg_match('/\bHDR(?:10)?\b/i',($s['label']??'').' '.($s['detail']??'')),'early'=>!empty($s['early']),'providerId'=>(int)($s['providerId']??0),'matchStatus'=>$s['matchStatus']??'native','providerName'=>gv_text(preg_replace('~https?://\S+~i','[URL hidden]',(string)($s['provider']??''))??'',80),'sourceFingerprint'=>substr(hash('sha256',($s['identity']??'').'|'.$s['url']),0,12)];
     }
     return $out;
 }
@@ -2409,6 +2423,166 @@ $rule=round(gv_brand_line($upper($bottom),true,$prefix)+16,2); ?>
 <?php
 }
 
+function gc_defaults(): array {
+    return ['signup'=>0,'approval'=>0,'access'=>'open','download'=>'all','cast'=>'all','limit'=>2,
+        'web'=>0,'header'=>0,'footer'=>0,'rows'=>0,'detail'=>0,'banner'=>'','target'=>'','uploaded'=>0,
+        'player'=>0,'pre'=>0,'mid'=>0,'post'=>0,'pause'=>0,'interval'=>15,'skip'=>5,'mp4'=>'','vast'=>''];
+}
+function gc_settings(PDO $db): array {
+    return (json_decode(gv_get($db,'access_ads','{}'),true)?:[])+gc_defaults();
+}
+function gc_member(PDO $db,string $sid): array {
+    if(!$sid)return [];
+    $q=$db->prepare("SELECT u.* FROM customer_sessions s JOIN customers u ON s.uid=u.id WHERE s.sid=? AND s.seen>? AND u.status='active'");
+    $q->execute([$sid,time()-86400]);return $q->fetch()?:[];
+}
+function gc_right(array $cfg,array $user,string $feature): bool {
+    $mode=$user[$feature]??'inherit';
+    if($mode!=='inherit')return $mode==='allow';
+    return $cfg[$feature]==='all'||($cfg[$feature]==='members'&&$user);
+}
+function gc_choice(string $key,array $options): string {
+    $v=$_POST[$key]??'';if(!in_array($v,$options,true))throw new GvError('Invalid setting.');return $v;
+}
+function gc_name(): string {
+    $name=gv_scalar($_POST['username']??'',40);
+    if(!preg_match('/^[A-Za-z0-9_.-]{3,40}$/D',$name))throw new GvError('Use 3–40 letters, digits, dots, underscores or hyphens.');
+    return $name;
+}
+function gc_password(string $field='password'): string {
+    $v=$_POST[$field]??null;
+    if(!is_string($v)||strlen($v)<12||strlen($v)>72||str_contains($v,chr(0)))throw new GvError('Use a password of 12–72 bytes.');
+    return password_hash($v,PASSWORD_DEFAULT);
+}
+function gc_customer_write(PDO $db,array $cfg,bool $staff): void {
+    $id=$staff?gv_int($_POST['uid']??0,0,2147483647,-1):0;
+    $cmd=$staff?gc_choice('cmd',['save','delete','revoke','logout_all']):'save';
+    if($id<0||(!$id&&$cmd!=='save'))throw new GvError('Invalid account.');
+    if($cmd==='delete'){
+        if(($_POST['confirm']??'')!=='1')throw new GvError('Confirm account deletion.');
+        $db->prepare('DELETE FROM customers WHERE id=?')->execute([$id]);return;
+    }
+    if($cmd==='revoke'||$cmd==='logout_all'){
+        if($cmd==='revoke')$db->prepare('DELETE FROM customer_sessions WHERE uid=? AND sid=?')->execute([$id,gv_scalar($_POST['sid']??'',64)]);
+        else $db->prepare('DELETE FROM customer_sessions WHERE uid=?')->execute([$id]);
+        return;
+    }
+    $name=gc_name();$display=gv_scalar($_POST['display']??'',80)?:$name;
+    $status=$staff?gc_choice('status',['active','pending','suspended']):($cfg['approval']?'pending':'active');
+    $limit=$staff?gv_int($_POST['devices']??'',0,999,-1):$cfg['limit'];
+    if($limit<0)throw new GvError('Invalid device limit.');
+    $values=[$name,$display,$status,$limit,$staff&&isset($_POST['adfree'])?1:0];
+    foreach(['download','cast'] as $k)$values[]=$staff?gc_choice($k,['inherit','allow','deny']):'inherit';
+    $hash=(!$id||($_POST['password']??'')!=='')?gc_password():'';
+    $db->beginTransaction();
+    try{
+        if(!$id)$db->prepare('INSERT INTO customers(username,display,status,devices,adfree,download,cast,pass) VALUES(?,?,?,?,?,?,?,?)')->execute([...$values,$hash]);
+        else{
+            $db->prepare("UPDATE customers SET username=?,display=?,status=?,devices=?,adfree=?,download=?,cast=?,pass=COALESCE(NULLIF(?,''),pass) WHERE id=?")->execute([...$values,$hash,$id]);
+            if($hash||$status!=='active')$db->prepare('DELETE FROM customer_sessions WHERE uid=?')->execute([$id]);
+            elseif($limit)$db->prepare('DELETE FROM customer_sessions WHERE uid=? AND sid NOT IN (SELECT sid FROM customer_sessions WHERE uid=? ORDER BY seen DESC LIMIT ?)')->execute([$id,$id,$limit]);
+        }
+        $db->commit();
+    }catch(Throwable $e){$db->rollBack();throw new GvError('Could not save the account. Check for a duplicate username.');}
+}
+function gc_login(PDO $db,string $previous): void {
+    gv_rate($db,'customer-login',15,300);
+    $q=$db->prepare('SELECT * FROM customers WHERE username=?');$q->execute([gc_name()]);$u=$q->fetch();$q->closeCursor();
+    $password=$_POST['password']??'';
+    if(!is_string($password)||strlen($password)>72||!password_verify($password,$u['pass']??'$2y$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2uheWG/igi')||!$u)throw new GvError('Incorrect username or password.');
+    if($u['status']!=='active')throw new GvError($u['status']==='pending'?'Awaiting administrator approval.':'Account suspended.');
+    $token=bin2hex(random_bytes(32));$now=time();
+    $db->beginTransaction();
+    try{
+        $db->prepare('DELETE FROM customer_sessions WHERE seen<=? OR sid=?')->execute([$now-86400,$previous]);
+        $q=$db->prepare('SELECT COUNT(*) FROM customer_sessions WHERE uid=?');$q->execute([$u['id']]);
+        if($u['devices']&&(int)$q->fetchColumn()>=(int)$u['devices'])throw new GvError('Device limit reached. Sign out on another device or ask the administrator to end that session.');
+        $db->prepare('INSERT INTO customer_sessions(sid,uid,seen,agent) VALUES(?,?,?,?)')->execute([hash('sha256',$token),$u['id'],$now,gv_text($_SERVER['HTTP_USER_AGENT']??'Browser',160)]);
+        $q=$db->prepare("UPDATE customers SET last_login=? WHERE id=? AND pass=? AND status='active'");$q->execute([$now,$u['id'],$u['pass']]);
+        if(!$q->rowCount())throw new GvError('Account changed. Sign in again.');
+        $db->commit();
+    }catch(Throwable $e){$db->rollBack();throw $e;}
+    session_regenerate_id(true);$_SESSION['member']=$token;$_SESSION['gv_csrf']=bin2hex(random_bytes(32));
+}
+function gc_save_config(PDO $db,array $cfg): void {
+    $ads=$_POST['action']==='ads_settings';
+    foreach($ads?['web','header','footer','rows','detail','player','pre','mid','post','pause']:['signup','approval'] as $k)$cfg[$k]=(int)isset($_POST[$k]);
+    if(!$ads){
+        $cfg['access']=gc_choice('access',['open','watch','private']);
+        foreach(['download','cast'] as $k)$cfg[$k]=gc_choice($k,['all','members','off']);
+        $cfg['limit']=gv_int($_POST['limit']??'',0,999,-1);
+        if($cfg['limit']<0)throw new GvError('Invalid default device limit.');
+    }else{
+        foreach(['banner','target','mp4','vast'] as $k){
+            $url=trim((string)($_POST[$k]??''));
+            if($url!=='')gv_url_parts($url);
+            $cfg[$k]=$url;
+        }
+        $cfg['skip']=gv_int($_POST['skip']??'',0,600,5);$cfg['interval']=gv_int($_POST['interval']??'',1,240,15);
+        $file=$_FILES['art']??[];
+        if(($file['error']??UPLOAD_ERR_NO_FILE)!==UPLOAD_ERR_NO_FILE){
+            if($file['error']!==UPLOAD_ERR_OK||$file['size']>2097152||!is_uploaded_file($file['tmp_name']))throw new GvError('Upload a banner up to 2 MB.');
+            $bytes=file_get_contents($file['tmp_name']);$img=@getimagesizefromstring($bytes);
+            if(!$img||!in_array($img['mime'],['image/png','image/jpeg','image/webp'],true)||$img[0]*$img[1]>16000000)throw new GvError('Use a PNG, JPEG or WebP banner.');
+            $cfg['uploaded']=1;
+        }elseif(isset($_POST['clear_art']))$cfg['uploaded']=0;
+        if(($cfg['web']||($cfg['player']&&$cfg['pause']))&&!$cfg['uploaded']&&!$cfg['banner'])throw new GvError('Choose a banner image first.');
+        if($cfg['player']&&($cfg['pre']||$cfg['mid']||$cfg['post'])&&!$cfg['mp4']&&!$cfg['vast'])throw new GvError('Enter a video ad or VAST URL.');
+    }
+    $db->beginTransaction();
+    try{
+        if(isset($bytes))gv_set($db,'ad_art',$img['mime'].'|'.base64_encode($bytes));
+        elseif(!$cfg['uploaded'])gv_set($db,'ad_art','');
+        gv_set($db,'access_ads',json_encode($cfg,JSON_THROW_ON_ERROR));$db->commit();
+    }catch(Throwable $e){$db->rollBack();throw $e;}
+}
+function gc_data(PDO $db,int $uid): array {
+    $out=['list'=>[],'resume'=>[],'history'=>[]];
+    $q=$db->prepare('SELECT kind,body FROM customer_items WHERE uid=? ORDER BY stamp DESC,rowid DESC');$q->execute([$uid]);
+    foreach($q as $r)$out[$r['kind']][]=json_decode($r['body'],true);
+    return $out;
+}
+function gc_sync(PDO $db,int $uid): void {
+    $kind=gc_choice('kind',['resume','list']);$key=gv_scalar($_POST['item']??'',620);
+    $raw=gv_scalar($_POST['body']??'',16000);$item=json_decode($raw,true);
+    if(!$key||!is_array($item)||!is_string($item['title']??null))throw new GvError('Invalid entry.');
+    if($kind==='list'){
+        if(!is_int($item['id']??null)||$item['id']<1||!in_array($item['type']??'',['movie','tv'],true)||$key!==$item['type'].':'.$item['id'])throw new GvError('Invalid title.');
+    }else{
+        $url=$item['url']??'';
+        if(!is_string($url)||!str_starts_with($url,gv_url().'?')||($item['key']??'')!==$key)throw new GvError('Invalid episode.');
+        parse_str((string)parse_url($url,PHP_URL_QUERY),$args);
+        if(!is_string($item['genres']??'')||!is_numeric($item['duration']??null)||!is_numeric($item['seconds']??null)||($args['view']??'')!=='watch')throw new GvError('Invalid playback route.');
+    }
+    foreach($item as $v)if(!is_scalar($v)&&$v!==null)throw new GvError('Invalid item.');
+    $db->beginTransaction();
+    try{
+        $put=$db->prepare('INSERT INTO customer_items(uid,kind,item,body,stamp) VALUES(?,?,?,?,?) ON CONFLICT(uid,kind,item) DO UPDATE SET body=excluded.body,stamp=excluded.stamp');
+        foreach(($kind==='resume'&&isset($_POST['watched']))?['history','resume']:[$kind] as $k){
+            if($k===$kind&&isset($_POST['remove']))$db->prepare('DELETE FROM customer_items WHERE uid=? AND kind=? AND item=?')->execute([$uid,$k,$key]);
+            else{
+                $put->execute([$uid,$k,$key,$raw,(int)(microtime(true)*1000000)]);
+                $db->prepare('DELETE FROM customer_items WHERE rowid IN (SELECT rowid FROM customer_items WHERE uid=? AND kind=? ORDER BY stamp DESC LIMIT -1 OFFSET ?)')->execute([$uid,$k,$k==='resume'?60:200]);
+            }
+        }
+        $db->commit();
+    }catch(Throwable $e){$db->rollBack();throw $e;}
+}
+function gc_fields(string $action): void { ?>
+<input type="hidden" name="csrf" value="<?=gv_csrf()?>"><input type="hidden" name="action" value="<?=gv_e($action)?>">
+<?php }
+function gc_options(array $items,string $current):void {
+    foreach($items as $k=>$v)echo '<option value="'.gv_e($k).'"'.($current===$k?' selected':'').'>'.gv_e($v).'</option>';
+}
+function gc_banner(array $cfg,string $slot):void {
+    if(!$cfg['web']||!$cfg[$slot])return;
+    $src=$cfg['uploaded']?gv_url(['view'=>'ad_art']):$cfg['banner'];if(!$src)return;
+    echo '<aside class="gc-banner" aria-label="Advertisement"><small>Sponsored</small>';
+    if($cfg['target'])echo '<a href="'.gv_e($cfg['target']).'" target="_blank" rel="noopener sponsored noreferrer">';
+    echo '<img loading="lazy" alt="Advertisement" referrerpolicy="no-referrer" src="'.gv_e($src).'">';
+    if($cfg['target'])echo '</a>';
+    echo '</aside>';
+}
 // App startup.
 umask(0077);
 $nonce=base64_encode(random_bytes(18));
@@ -2427,6 +2601,7 @@ $workerCsp=$watchCsp?'blob:':"'none'";
 $frameCsp=$playerOnly?"'self'":"'none'";
 $frameSources=$watchCsp?"https://*.google.com https://*.gstatic.com":"'none'";
 $imageCsp=(!defined('GV_ADMIN_ENTRY')&&($_GET['view']??'catalog')==='catalog'&&!isset($_GET['type'])&&empty($_GET['q']))||!defined('GV_ADMIN_ENTRY')&&in_array(($_GET['view']??''),['addon_catalog','catalogs','addon_title'],true)||(!defined('GV_ADMIN_ENTRY')&&$watchCsp&&!empty($_GET['addon']))?"'self' https:":"'self' https://image.tmdb.org";
+if(!defined('GV_ADMIN_ENTRY'))$imageCsp="'self' https:";
 header("Content-Security-Policy: default-src 'self'; script-src 'nonce-$nonce'".($watchCsp?" https://www.gstatic.com https://*.google.com":"")."; style-src 'nonce-$nonce'; img-src $imageCsp; media-src $mediaCsp; connect-src $connectCsp; worker-src $workerCsp; base-uri 'none'; form-action 'self'; frame-src $frameSources; frame-ancestors $frameCsp; object-src 'none'");
 try{
     if(PHP_VERSION_ID<80100||!extension_loaded('pdo_sqlite')||!extension_loaded('curl')||!extension_loaded('openssl'))throw new GvError('This application requires PHP 8.1+, PDO_SQLite, cURL and OpenSSL.');
@@ -2450,10 +2625,82 @@ try{
     echo '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Setup required</title><h1>VOD Studio</h1><p>'.gv_e($e instanceof GvError?$e->getMessage():'Private database or PHP session could not be initialized. Check server permissions and extensions.').'</p></html>';exit;
 }
 
+$policy=gc_settings($db);
+$memberSid=isset($_SESSION['member'])?hash('sha256',$_SESSION['member']):'';
+$customer=gc_member($db,$memberSid);
+if(!$customer){unset($_SESSION['member']);$memberSid='';}
+elseif(!defined('GV_STREAM_ENTRY'))$db->prepare('UPDATE customer_sessions SET seen=? WHERE sid=? AND seen<?')->execute([time(),$memberSid,time()-60]);
+$canDownload=gc_right($policy,$customer,'download');$canCast=gc_right($policy,$customer,'cast');
+$ads=$policy;
+if(!empty($customer['adfree'])||defined('GV_ADMIN_ENTRY'))$ads['web']=$ads['player']=0;
+$showAccount=$policy['signup']||$policy['access']!=='open'||$policy['download']==='members'||$policy['cast']==='members'||$customer||$db->query('SELECT 1 FROM customers LIMIT 1')->fetchColumn();
+if(!defined('GV_STREAM_ENTRY')&&!defined('GV_ADMIN_ENTRY')&&$installed){
+    $route=gv_scalar($_GET['view']??'catalog',30);
+    if($route==='account_state'){
+        header('Cache-Control: private, no-store');
+        header('Content-Type: application/json');
+        echo json_encode(['uid'=>(int)($customer['id']??0),'access'=>$policy['access'],'cast'=>$canCast,'download'=>$canDownload,'free'=>!empty($customer['adfree'])]);exit;
+    }
+    if($showAccount||$policy['access']!=='open')header('Cache-Control: private, no-store');
+    if($route==='account'&&($_SERVER['REQUEST_METHOD']??'GET')==='POST'){
+        $op=gv_scalar($_POST['action']??'',32);
+        try{
+            if(!gv_https()&&!gv_local())throw new GvError('Open the site over HTTPS to sign in.');gv_check_csrf();
+            if($op==='sync'){
+                if(!$customer||($_POST['uid']??'')!==(string)$customer['id'])throw new GvError('Sign in again.');
+                gv_rate($db,'sync-'.$customer['id'],120,60);
+                gc_sync($db,(int)$customer['id']);http_response_code(204);exit;
+            }
+            if($op==='signout'){
+                $db->prepare('DELETE FROM customer_sessions WHERE sid=?')->execute([$memberSid]);unset($_SESSION['member']);
+                session_regenerate_id(true);$_SESSION['gv_csrf']=bin2hex(random_bytes(32));
+            }elseif(!$customer&&$op==='signin'){
+                if(!$showAccount)throw new GvError('Sign-in unavailable.');
+                gc_login($db,$memberSid);
+                $next=gv_scalar($_POST['next']??'',4096);
+                if(str_starts_with($next,gv_url().'?')&&!str_starts_with($next,'//')&&!str_contains($next,chr(92))){
+                    parse_str((string)parse_url($next,PHP_URL_QUERY),$dest);
+                    if(in_array($dest['view']??'',['watch','title','addon_title','catalogs','addon_catalog','list','catalog'],true))gv_redirect($dest);
+                }
+                gv_redirect();
+            }elseif(!$customer&&$op==='signup'&&$policy['signup']){
+                gv_rate($db,'signup',8,3600);
+                if(($_POST['password']??null)!==($_POST['repeat']??''))throw new GvError('Passwords do not match.');
+                gc_customer_write($db,$policy,false);gv_flash($policy['approval']?'Registration received. Awaiting approval.':'Account created. Sign in below.');
+            }elseif($customer&&$op==='profile'){
+                $display=gv_scalar($_POST['display']??'',80)?:$customer['username'];
+                if(($_POST['password']??'')!==''){
+                    gv_rate($db,'profile-password',10,300);
+                    if(!password_verify((string)($_POST['current']??''),$customer['pass']))throw new GvError('Current password is incorrect.');
+                    if($_POST['password']!==($_POST['repeat']??''))throw new GvError('Passwords do not match.');
+                    $hash=gc_password();
+                    $db->beginTransaction();
+                    $q=$db->prepare('UPDATE customers SET pass=? WHERE id=? AND pass=?');$q->execute([$hash,$customer['id'],$customer['pass']]);
+                    if(!$q->rowCount())throw new GvError('Sign in again.');
+                    $db->prepare('DELETE FROM customer_sessions WHERE uid=? AND sid<>?')->execute([$customer['id'],$memberSid]);$db->commit();
+                }
+                $db->prepare('UPDATE customers SET display=? WHERE id=?')->execute([$display,$customer['id']]);gv_flash('Profile saved.');
+            }else throw new GvError('This action is unavailable.');
+        }catch(Throwable $e){
+            if($db->inTransaction())$db->rollBack();
+            if($op==='sync'){http_response_code(403);exit;}
+            gv_flash($e instanceof GvError?$e->getMessage():'Unable to update your account.',true);
+        }
+        gv_redirect(['view'=>'account']+($op==='signin'?['next'=>gv_scalar($_POST['next']??'',4096)]:[]));
+    }
+    if($route==='ad_art'){
+        if(!$ads['uploaded']||(!$ads['web']&&!$ads['player'])){http_response_code(404);exit;}
+        [$mime,$data]=explode('|',gv_get($db,'ad_art'),2);header('Content-Type: '.$mime);header('Cache-Control: private, no-store');echo base64_decode($data);exit;
+    }
+    if(!$customer&&!in_array($route,['account','admin'],true)&&($policy['access']==='private'||($policy['access']==='watch'&&in_array($route,['watch','media','captions'],true)))){
+        if(in_array($route,['media','captions','home_feed','addon_feed','recommendations'],true)||isset($_GET['gc_sources'])){http_response_code(401);exit;}
+        gv_redirect(['view'=>'account','next'=>gv_url($_GET)]);
+    }
+}
 if(!defined('GV_ADMIN_ENTRY')&&(defined('GV_STREAM_ENTRY')||($_GET['view']??'')==='media')){
     if(!$installed)gv_media_fail(503,'Complete first-run setup before using the media gateway.');
     if(defined('GV_STREAM_ENTRY')){
-        unset($_GET['download']);
+        if(isset($_GET['vod'])&&$policy['access']!=='open')gv_media_fail(403,'Sign-in required.');
         if(isset($_GET['vod']))gv_export_resolve($db,$key);
         try{$externalPayload=gv_media_ticket_open(gv_scalar($_GET['ticket']??'',8000),$key);if(($externalPayload['x']??false)!==true)throw new GvError('External ticket required.');}catch(Throwable $e){gv_media_fail(403,'Invalid or expired external playback ticket.');}
     }
@@ -2492,6 +2739,11 @@ if(($_SERVER['REQUEST_METHOD']??'GET')==='POST'){
             unset($_SESSION['gv_auth'],$_SESSION['gv_seen']);session_regenerate_id(true);$_SESSION['gv_csrf']=bin2hex(random_bytes(32));gv_redirect();
         }
         if(!$admin)throw new GvError('Administrator sign-in required.');
+        if(in_array($action,['access_settings','ads_settings','manage_customer'],true)){
+            if(!defined('GV_ADMIN_ENTRY'))throw new GvError('Open the admin dashboard.');
+            if($action==='manage_customer')gc_customer_write($db,$policy,true);else gc_save_config($db,$policy);
+            gv_flash('Changes saved.');gv_redirect(['view'=>'admin']);
+        }
         if($action==='export_m3u')gv_export_m3u($db,$key);
         if($action==='settings'){
             $branding=gv_scalar($_POST['site_name']??'',80);if($branding==='')throw new GvError('Enter a site name.');
@@ -2560,7 +2812,7 @@ if(($_SERVER['REQUEST_METHOD']??'GET')==='POST'){
 }
 
 $view=defined('GV_ADMIN_ENTRY')?'admin':gv_scalar($_GET['view']??'catalog',30);
-if(!in_array($view,['catalog','title','watch','admin','list','catalogs','addon_catalog','addon_title'],true))$view='catalog';
+if(!in_array($view,['catalog','title','watch','admin','account','list','catalogs','addon_catalog','addon_title'],true))$view='catalog';
 if(!defined('GV_ADMIN_ENTRY')&&$view==='admin'){
     $edit=gv_int($_GET['edit']??0,1,2147483647,0);$target=['view'=>'admin'];if($edit)$target['edit']=$edit;gv_redirect($target);
 }
@@ -2787,7 +3039,7 @@ if(!$nativeRoute&&in_array($view,['catalogs','addon_catalog','addon_title'],true
         $error=$e instanceof GvError?$e->getMessage():'The add-on catalog is temporarily unavailable. Error reference: '.$ref;
     }
 }
-if(!$nativeRoute&&$view!=='admin'&&$view!=='list'&&!in_array($view,['catalogs','addon_catalog','addon_title'],true)){
+if(!$nativeRoute&&$view!=='admin'&&$view!=='account'&&$view!=='list'&&!in_array($view,['catalogs','addon_catalog','addon_title'],true)){
     try{
         gv_rate($db,'browse',120,60);
         if(!$configured)throw new GvError('The catalog is not configured yet. Add a TMDB credential in Admin.');
@@ -2876,6 +3128,7 @@ if($view==='watch'&&!$playerOnly&&$details&&!empty($details['id'])&&empty($detai
         try{$recommendations=$collectRecommendations(gv_tmdb($db,$key,'/'.$type.'/popular',['page'=>1],1800,true));}catch(Throwable $e){}
     }
 }
+$library=$customer&&$view!=='admin'?gc_data($db,(int)$customer['id']):null;
 $flash=$_SESSION['gv_flash']??null;unset($_SESSION['gv_flash']);
 $homeEnabled=$isHome?$db->query('SELECT id FROM addons WHERE enabled=1')->fetchAll(PDO::FETCH_COLUMN):[];
 $menuAddons=$db->query("SELECT id,menu_name FROM addons WHERE enabled=1 AND menu_name<>'' ORDER BY sort_order,id")->fetchAll();
@@ -3853,6 +4106,27 @@ body.gc-cinematic{isolation:isolate}
 @media(max-width:1050px){#admin-addons .gc-admin-addon-grid{grid-template-columns:1fr}}
 @media(max-width:560px){#admin-addons .card{padding:15px}#admin-addons .addon-row .btn-row{width:100%}}
 
+.gc-members{max-width:980px;margin:32px auto;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));align-items:start;gap:20px}
+.gc-config{min-width:0;overflow-wrap:anywhere}
+.gc-config .field,.gc-config h3,.gc-config h2{margin:12px 0}
+.gc-config .field input,.gc-config .field select{width:100%;min-width:0;max-width:100%}
+.gc-config .gc-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,245px),1fr));gap:0 14px}
+.gc-flex{display:flex;flex-wrap:wrap;gap:12px 20px;align-items:center;margin:14px 0}
+.gc-flex .check{margin:0}
+.gc-person,.gc-history{border-top:1px solid #ffffff18;padding:14px 0;display:block}
+.gc-person summary{cursor:pointer;font-weight:650}.gc-person[open] summary,.gc-history:hover{color:#c799ff}
+.gc-banner{margin:14px auto;max-width:970px;text-align:center}
+.gc-banner small{display:block;color:#aaa5b8;font-size:10px;text-transform:uppercase;letter-spacing:.1em;margin-bottom:4px}
+.gc-banner img{max-width:100%;max-height:160px;object-fit:contain;border-radius:9px}
+#gc-commercial,#gc-pause-ad{position:absolute;inset:0;background:#050408;z-index:999;display:grid;place-content:center;pointer-events:auto}
+#gc-commercial[hidden],#gc-pause-ad[hidden],#gc-commercial [hidden]{display:none!important}
+#gc-commercial video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;opacity:1;visibility:visible}
+.gc-ad-tools{position:absolute;bottom:6%;right:4%;left:4%;display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;color:white;font-size:12px;z-index:2}
+.gc-ad-tools span,.gc-ad-tools a{padding:6px;background:#000a;border-radius:6px}.gc-ad-tools span{margin-right:auto}
+.gc-ad-tools .btn,#gc-pause-ad .btn{font-size:12px;padding:8px 12px;min-height:32px;justify-self:center;background:#191327ef}
+#gc-pause-ad{background:#0009;inset:14% 8%;border-radius:12px}#gc-pause-ad img{max-height:min(120px,24vh)}
+<?php if(!$canDownload):?>#gc-embed-download,#gc-embed-m3u,#gc-embed-vlc{display:none!important}<?php endif;?>
+<?php if(!$canCast):?>#gc-embed-cast{display:none!important}<?php endif;?>
 </style>
 </head>
 <?php
@@ -3873,21 +4147,55 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
         <a class="<?=!$isHome&&!$multiSearch&&$view==='catalog'&&$type==='tv'?'active':''?>" href="<?=gv_link(['type'=>'tv'])?>">Series</a>
         <?php foreach($menuAddons as $menu):?><a class="<?=$catalogAddonId===(int)$menu['id']&&in_array($view,['catalogs','addon_catalog','addon_title','watch'],true)?'active':''?>" href="<?=gv_link(['view'=>'catalogs','addon'=>(int)$menu['id']])?>"><?=gv_e($menu['menu_name'])?></a><?php endforeach;?>
         <a class="<?=$view==='list'?'active':''?>" href="<?=gv_link(['view'=>'list'])?>">My List</a>
+        <?php if($showAccount&&$view!=='admin'):?><a href="<?=gv_link(['view'=>'account'])?>"><?=gv_e($customer?'Account':'Sign in')?></a><?php endif;?>
     </nav>
     <div class="spacer"></div>
     <details class="gc-find"><summary aria-label="Search titles"><span class="search-icon"></span><span>Search</span></summary>
         <form class="search" method="get" action="<?=gv_link()?>"><button class="search-icon" type="submit" aria-label="Submit search"></button><input type="search" name="q" aria-label="Search titles and people" placeholder="Search titles and people" value="<?=gv_e($q)?>" maxlength="140" required></form>
     </details>
     <details class="gc-profile"><summary aria-label="Profile menu"><span><?=gv_e(preg_match('/^./u',$site,$initial)?$initial[0]:'G')?></span><svg width="17" height="12" viewBox="0 0 18 12" aria-hidden="true"><path d="m2 2 7 7 7-7" fill="none" stroke="currentColor" stroke-width="2"/></svg></summary>
-        <div><a href="<?=gv_link(['view'=>'list'])?>">My List</a><a href="<?=gv_link(['view'=>'admin'])?>">Admin</a></div>
+        <div><a href="<?=gv_link(['view'=>'list'])?>">My List</a><?php if($showAccount):?><a href="<?=gv_link(['view'=>'account'])?>"><?=$customer?'My account':'Sign in'?></a><?php endif;?><a href="<?=gv_link(['view'=>'admin'])?>">Admin</a></div>
     </details>
 </header>
 <?php endif;?>
 <main class="wrap <?=$isHome?'home-wrap':''?> <?=$view==='admin'?'admin-wrap':''?> <?=$view==='title'?'detail-wrap':''?> <?=$view==='watch'?'watch-wrap':''?>">
-<?php if(is_array($flash)):?><div class="alert <?=$flash['error']?'error':'ok'?>" role="status"><?=gv_e($flash['text'])?></div><?php endif;?>
+<?php if(!$playerOnly&&$view!=='account'){gc_banner($ads,'header');if(in_array($view,['title','addon_title'],true))gc_banner($ads,'detail');}
+if(is_array($flash)):?><div class="alert <?=$flash['error']?'error':'ok'?>" role="status"><?=gv_e($flash['text'])?></div><?php endif;?>
 <?php if($error!==''):?><div class="alert error" role="alert"><?=gv_e($error)?></div><?php endif;?>
 
-<?php if($view==='admin'): ?>
+<?php if($view==='account'):?>
+<div class="gc-members">
+<?php if(!$customer):?>
+<section class="card gc-config"><h2>Sign in</h2>
+<?php if(isset($_GET['next'])):?><p class="muted">Sign in to continue.</p><?php endif;?>
+<form method="post"><?php gc_fields('signin');?><input type="hidden" name="next" value="<?=gv_e(gv_scalar($_GET['next']??'',4096))?>">
+<label class="field">Username<input name="username" autocomplete="username" required maxlength="40"></label>
+<label class="field">Password<input name="password" type="password" autocomplete="current-password" required></label>
+<button class="btn">Sign in</button></form></section>
+<?php if($policy['signup']):?><section class="card gc-config"><h2>Create account</h2>
+<?php if($policy['approval']):?><p class="muted">An administrator will review your registration.</p><?php endif;?>
+<form method="post"><?php gc_fields('signup');?>
+<label class="field">Username<input name="username" autocomplete="username" required minlength="3" maxlength="40" placeholder="Letters, numbers, dots, _ or -"></label>
+<label class="field">Display name<input name="display" maxlength="80"></label>
+<label class="field">Password<input name="password" type="password" required autocomplete="new-password" minlength="12" maxlength="72" placeholder="At least 12 characters"></label>
+<label class="field">Repeat password<input name="repeat" type="password" autocomplete="new-password" required></label>
+<button class="btn">Register</button></form></section><?php endif;?>
+<?php else:?>
+<section class="card gc-config"><div class="section-title"><h2><?=gv_e($customer['username'])?></h2><form method="post"><?php gc_fields('signout');?><button class="btn secondary">Sign out</button></form></div>
+<form method="post"><?php gc_fields('profile');?>
+<label class="field">Display name<input name="display" maxlength="80" value="<?=gv_e($customer['display'])?>"></label>
+<details class="gc-person"><summary>Change password</summary>
+<label class="field">Current password<input name="current" type="password" autocomplete="current-password"></label>
+<label class="field">New password<input name="password" type="password" autocomplete="new-password" minlength="12" maxlength="72"></label>
+<label class="field">Repeat password<input name="repeat" type="password" autocomplete="new-password"></label></details>
+<button class="btn">Save profile</button></form></section>
+<section class="card gc-config"><h2>Watch history</h2>
+<?php if(!$library['history']):?><p class="muted">Your recent titles will appear here.</p><?php endif;?>
+<?php foreach($library['history'] as $item):?><a class="gc-history" href="<?=gv_e($item['url'])?>"><?=gv_e($item['title'])?> <small><?=gv_e($item['episode']??'')?></small></a><?php endforeach;?>
+</section>
+<?php endif;?></div>
+<?php elseif($view==='admin'): ?>
+
     <?php if(!$installed):?>
     <div class="narrow card">
         <div class="gc-label">Control center</div><h2>First-run setup</h2><p class="muted">The private SQLite database has been created. No database server is needed.</p>
@@ -3904,7 +4212,7 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
     <?php if(!gv_https()&&!gv_local()):?><p class="warning">Sign in using HTTPS.</p><?php endif;?>
     <form method="post"><input type="hidden" name="csrf" value="<?=gv_csrf()?>"><input type="hidden" name="action" value="login"><label class="field">Password<input type="password" name="password" autocomplete="current-password" required></label><div class="form-actions"><button class="btn">Sign in</button></div></form></div>
     <?php else:?>
-<div class="gc-admin-shell"><aside class="gc-admin-side" aria-label="Admin sections"><div class="gc-admin-kicker">CONTROL CENTER</div><a href="#admin-overview">Overview</a><a href="#admin-settings">Catalog &amp; playback</a><a href="#admin-addons">Add-ons</a><a href="#admin-export">M3U export</a><a href="#admin-diagnostics">Diagnostics</a><a href="#admin-security">Security</a><a href="<?=gv_link()?>">Return to website</a></aside><div class="gc-admin-content">
+<div class="gc-admin-shell"><aside class="gc-admin-side" aria-label="Admin sections"><div class="gc-admin-kicker">CONTROL CENTER</div><a href="#admin-overview">Overview</a><a href="#admin-settings">Catalog &amp; playback</a><a href="#admin-addons">Add-ons</a><a href="#gc-access">Access</a><a href="#gc-customers">Customers</a><a href="#gc-ads">Advertising</a><a href="#admin-export">M3U export</a><a href="#admin-diagnostics">Diagnostics</a><a href="#admin-security">Security</a><a href="<?=gv_link()?>">Return to website</a></aside><div class="gc-admin-content">
 <section id="admin-overview" class="gc-admin-section"><div class="admin-heading"><div><div class="gc-label">Administration</div><h1>Dashboard</h1></div><form method="post" class="mini"><input type="hidden" name="csrf" value="<?=gv_csrf()?>"><input type="hidden" name="action" value="logout"><button class="btn secondary" type="submit">Sign out</button></form></div>
 <p class="muted">Manage your standalone VOD website, providers and local library.</p><div class="gc-admin-stats"><div class="card"><span>Cached entries</span><strong><?= (int)$db->query("SELECT COUNT(*) FROM vod_export_index i WHERE i.addon_id=0 OR EXISTS (SELECT 1 FROM addons a WHERE a.id=i.addon_id AND a.enabled=1)")->fetchColumn() ?></strong></div><div class="card"><span>Enabled add-ons</span><strong><?=count(array_filter($allAddons,static fn($a)=>(int)$a['enabled']===1))?></strong></div><div class="card"><span>TMDB credential</span><strong><?=$configured?'Saved':'Not set'?></strong></div></div></section>
 <section id="admin-settings" class="gc-admin-section">        <section class="card">
@@ -3991,7 +4299,54 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
     })();
     </script>
     <?php endif;?></section>
-</div></section><section id="admin-export" class="gc-admin-section">    <section class="card"><h2>Complete VOD M3U</h2><form method="post"><input type="hidden" name="csrf" value="<?=gv_csrf()?>"><input type="hidden" name="action" value="export_m3u"><button class="btn" type="submit">Download Cached VOD M3U</button></form><p>Cached entries: <?= (int)$db->query("SELECT COUNT(*) FROM vod_export_index i WHERE i.addon_id=0 OR EXISTS (SELECT 1 FROM addons a WHERE a.id=i.addon_id AND a.enabled=1)")->fetchColumn() ?>. Use Full Catalog Sync below to populate this index without visiting titles. Export does not contact providers.</p></section>
+</div></section><section class="gc-admin-section" id="gc-access"><div class="card gc-config">
+<h2>Access &amp; permissions</h2>
+<form method="post"><?php gc_fields('access_settings');?>
+<div class="gc-fields">
+<label class="field">Guest access<select name="access"><?php gc_options(['open'=>'Browse and play','watch'=>'Browse only · sign in to play','private'=>'Require sign-in for the whole site'],$policy['access']);?></select></label>
+<label class="field">Default device limit · 0 for unlimited<input name="limit" type="number" min="0" max="999" required value="<?=$policy['limit']?>"></label>
+<?php foreach(['download'=>'Downloads','cast'=>'Casting'] as $k=>$label):?><label class="field"><?=$label?><select name="<?=$k?>"><?php gc_options(['all'=>'Everyone','members'=>'Signed-in customers','off'=>'Disabled'],$policy[$k]);?></select></label><?php endforeach;?>
+</div><div class="gc-flex">
+<?php foreach(['signup'=>'Allow public registration','approval'=>'Require administrator approval'] as $k=>$label):?><label class="check"><input type="checkbox" name="<?=$k?>" <?=$policy[$k]?'checked':''?>><?=$label?></label><?php endforeach;?></div>
+<p class="muted small">With registration off, only administrators can create accounts. Each signed-in browser counts as one device. Requiring sign-in also blocks anonymous M3U playback.</p>
+<button class="btn">Save access settings</button></form></div></section>
+<section class="gc-admin-section" id="gc-customers"><div class="card gc-config">
+<?php $users=$db->query('SELECT id,username,display,status,last_login,devices,adfree,download,"cast" FROM customers ORDER BY username')->fetchAll();
+$devices=[];foreach($db->query('SELECT * FROM customer_sessions WHERE seen>'.(time()-86400).' ORDER BY seen DESC') as $sessionRow)$devices[$sessionRow['uid']][]=$sessionRow;?>
+<div class="section-title"><h2>Customer accounts</h2><span class="muted"><?=count($users)?> total</span></div>
+<?php foreach(array_merge([['id'=>0,'status'=>'active','devices'=>$policy['limit'],'download'=>'inherit','cast'=>'inherit']],$users) as $u):$uid=(int)$u['id'];?>
+<details class="gc-person"><summary><?=$uid?gv_e($u['username']).' · '.gv_e($u['status']).' · '.count($devices[$uid]??[]).' sessions':'+ Create account'?></summary>
+<form method="post" autocomplete="off"><?php gc_fields('manage_customer');?><input type="hidden" name="uid" value="<?=$uid?>">
+<div class="gc-fields">
+<label class="field">Username<input name="username" required minlength="3" maxlength="40" value="<?=gv_e($u['username']??'')?>"></label>
+<label class="field">Display name<input name="display" maxlength="80" value="<?=gv_e($u['display']??'')?>"></label>
+<label class="field"><?=$uid?'Reset password · optional':'Password'?><input name="password" type="password" autocomplete="new-password" minlength="12" maxlength="72" <?=$uid?'':'required'?>></label>
+<label class="field">Status<select name="status"><?php gc_options(['active'=>'Active','pending'=>'Pending approval','suspended'=>'Suspended'],$u['status']);?></select></label>
+<label class="field">Device limit · 0 for unlimited<input name="devices" type="number" min="0" max="999" required value="<?=$u['devices']?>"></label>
+<?php foreach(['download'=>'Downloads','cast'=>'Casting'] as $k=>$label):?><label class="field"><?=$label?><select name="<?=$k?>"><?php gc_options(['inherit'=>'Site setting','allow'=>'Allow','deny'=>'Block'],$u[$k]);?></select></label><?php endforeach;?>
+</div><div class="gc-flex"><button class="btn" name="cmd" value="save"><?=$uid?'Save changes':'Create account'?></button><label class="check"><input type="checkbox" name="adfree" <?=!empty($u['adfree'])?'checked':''?>>Ad-free</label></div></form>
+<?php if($uid):?><p class="muted small">Last sign-in <?=empty($u['last_login'])?'never':gmdate('Y-m-d H:i',$u['last_login']).' UTC'?></p>
+<?php foreach($devices[$uid]??[] as $device):?><form method="post" class="gc-flex"><?php gc_fields('manage_customer');?><input type="hidden" name="uid" value="<?=$uid?>"><input type="hidden" name="sid" value="<?=gv_e($device['sid'])?>"><span class="small"><?=gv_e($device['agent'])?> · <?=gmdate('Y-m-d H:i',$device['seen'])?> UTC</span><button class="btn secondary" name="cmd" value="revoke">End session</button></form><?php endforeach;?>
+<form method="post" class="gc-flex"><?php gc_fields('manage_customer');?><input type="hidden" name="uid" value="<?=$uid?>"><button class="btn secondary" name="cmd" value="logout_all">Sign out all devices</button><label class="check"><input name="confirm" type="checkbox" value="1">Confirm deletion</label><button class="btn danger" name="cmd" value="delete">Delete account</button></form>
+<?php endif;?></details><?php endforeach;?></div></section>
+<section class="gc-admin-section" id="gc-ads"><div class="card gc-config"><h2>Advertising</h2>
+<form method="post" enctype="multipart/form-data"><?php gc_fields('ads_settings');?>
+<h3>Website placements</h3><div class="gc-flex">
+<?php foreach(['web'=>'Enable website ads','header'=>'Header','rows'=>'Between home rows','detail'=>'Title details','footer'=>'Footer'] as $k=>$label):?><label class="check"><input type="checkbox" name="<?=$k?>" <?=$policy[$k]?'checked':''?>><?=$label?></label><?php endforeach;?></div>
+<div class="gc-fields">
+<label class="field">Banner upload · up to 2 MB<input type="file" name="art" accept="image/jpeg,image/png,image/webp"></label>
+<?php if($policy['uploaded']):?><label class="check"><input type="checkbox" name="clear_art">Remove uploaded image and use URL</label><?php endif;?>
+<?php foreach(['banner'=>'Hosted banner URL','target'=>'Click destination'] as $k=>$label):?><label class="field"><?=$label?><input type="url" name="<?=$k?>" placeholder="https://" value="<?=gv_e($policy[$k])?>"></label><?php endforeach;?></div>
+<p class="small muted">An uploaded image takes priority. Pause ads use the same banner.</p>
+<h3>Player placements</h3><div class="gc-flex">
+<?php foreach(['player'=>'Enable player ads','pre'=>'Pre-roll','mid'=>'Mid-roll','post'=>'Post-roll','pause'=>'Pause banner'] as $k=>$label):?><label class="check"><input type="checkbox" name="<?=$k?>" <?=$policy[$k]?'checked':''?>><?=$label?></label><?php endforeach;?></div>
+<div class="gc-fields">
+<?php foreach(['vast'=>'VAST tag URL','mp4'=>'MP4 URL or fallback'] as $k=>$label):?><label class="field"><?=$label?><input type="url" name="<?=$k?>" placeholder="https://" value="<?=gv_e($policy[$k])?>"></label><?php endforeach;?>
+<label class="field">Mid-roll interval in minutes<input type="number" min="1" max="240" name="interval" value="<?=$policy['interval']?>" required></label>
+<label class="field">Skip after seconds · 0 for immediate<input type="number" min="0" max="600" name="skip" value="<?=$policy['skip']?>" required></label>
+</div><p class="small muted">Use HTTPS. VAST requires a CORS-enabled tag with linear MP4 media. Unavailable ads are skipped.</p>
+<button class="btn">Save advertising</button></form></div></section>
+<section id="admin-export" class="gc-admin-section">    <section class="card"><h2>Complete VOD M3U</h2><form method="post"><input type="hidden" name="csrf" value="<?=gv_csrf()?>"><input type="hidden" name="action" value="export_m3u"><button class="btn" type="submit">Download Cached VOD M3U</button></form><p>Cached entries: <?= (int)$db->query("SELECT COUNT(*) FROM vod_export_index i WHERE i.addon_id=0 OR EXISTS (SELECT 1 FROM addons a WHERE a.id=i.addon_id AND a.enabled=1)")->fetchColumn() ?>. Use Full Catalog Sync below to populate this index without visiting titles. Export does not contact providers.</p></section>
 <section class="card" id="gv-sync-panel" data-endpoint="<?=gv_link(['view'=>'admin'])?>" data-csrf="<?=gv_csrf()?>">
     <h2>Full Add-on Catalog Sync</h2>
     <p class="help">Index all discoverable titles and individual episodes from your enabled, authorized add-ons without opening their pages. No cron, VPS or video downloads required. Keep this Admin tab open while syncing; progress is saved if you close it.</p>
@@ -4133,6 +4488,7 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
     <?php endif;?>
     <?php if($isHome):?>
         <?php if($configured):?>
+        <?php gc_banner($ads,'rows');?>
         <div class="gc-fetch" data-feed="trending" data-heading="Trending Now"></div>
         <?php endif;?>
     <?php endif;?>
@@ -4333,7 +4689,106 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
     data-watch="<?=gv_link($nativeRoute?array_replace($nativeTarget,['view'=>'watch','video'=>$playId]):['view'=>'watch','type'=>$type,'id'=>$id,'season'=>$season,'episode'=>$episode])?>"
     data-name="<?=gv_e(gv_title($details))?>" data-episode="<?=gv_e($nativeRoute?($episodeTitle??''):($type==='tv'?'S'.$season.' E'.$episode:''))?>"
     data-genres="<?=gv_e(implode(',',array_map('intval',array_column((array)($details['genres']??[]),'id'))))?>"
-    data-image="<?=gv_e($nativeRoute?($watchShell?$nativeCachedPoster:gv_text($meta['background']??$meta['poster']??'',2048)):(gv_image($selectedEpisode['still_path']??$details['backdrop_path']??null,'w780')?:gv_image($details['poster_path']??null)))?>" aria-label="Video player"><span id="gc-page-media-title" hidden><?=gv_e($mediaTitle??gv_title($details))?></span><video id="video" controls playsinline webkit-playsinline preload="auto" referrerpolicy="no-referrer"<?php if(($poster=gv_image($details['backdrop_path']??null,'w1280'))!==''):?> poster="<?=gv_e($poster)?>"<?php endif;?>></video>
+    data-image="<?=gv_e($nativeRoute?($watchShell?$nativeCachedPoster:gv_text($meta['background']??$meta['poster']??'',2048)):(gv_image($selectedEpisode['still_path']??$details['backdrop_path']??null,'w780')?:gv_image($details['poster_path']??null)))?>" aria-label="Video player"><span id="gc-page-media-title" hidden><?=gv_e($mediaTitle??gv_title($details))?></span><video id="video" <?=!$canCast?'disableremoteplayback x-webkit-airplay="deny"':''?> controlslist="<?=!$canDownload?'nodownload':''?> <?=!$canCast?'noremoteplayback':''?>" controls playsinline webkit-playsinline preload="auto" referrerpolicy="no-referrer"<?php if(($poster=gv_image($details['backdrop_path']??null,'w1280'))!==''):?> poster="<?=gv_e($poster)?>"<?php endif;?>></video>
+<?php if($ads['player']):?>
+<div id="gc-commercial" hidden>
+<video playsinline preload="none" disablepictureinpicture disableremoteplayback></video>
+<div class="gc-ad-tools"><span>Advertisement</span><a target="_blank" rel="noopener noreferrer sponsored" hidden>Learn more</a><button type="button" class="btn secondary" id="gc-ad-audio">Unmute</button><button type="button" class="btn secondary" id="gc-ad-skip">Skip ad</button></div>
+</div>
+<?php if($ads['pause']):?><div id="gc-pause-ad" hidden><?php gc_banner(array_replace($ads,['web'=>1]),'pause');?><button type="button" class="btn secondary">Resume</button></div><?php endif;?>
+<script nonce="<?=gv_e($nonce)?>">
+(()=>{
+ const cfg=<?=json_encode(array_intersect_key($ads,array_flip(['pre','mid','post','interval','skip','mp4','vast','target'])),JSON_HEX_TAG|JSON_HEX_AMP)?>;
+ const box=document.getElementById('gc-commercial'),spot=box.querySelector('video'),content=document.getElementById('video'),frame=content.parentElement;
+ const skip=document.getElementById('gc-ad-skip'),sound=document.getElementById('gc-ad-audio'),link=box.querySelector('a'),paused=document.getElementById('gc-pause-ad');
+ let busy=false,first=true,next=cfg.interval*60,elapsed=0,last=0,pauseTimer,timeout,events={},sent=new Set(),roll=0,request;
+ const secure=value=>{try{const u=new URL(value);return u.protocol==='https:'&&!u.username&&!u.password?u.href:''}catch{return ''}};
+ const expand=url=>url.replace(/\[(?:CACHEBUSTING|CACHEBUSTER)\]|%%CACHEBUSTER%%/gi,()=>String(Math.floor(10000000+Math.random()*90000000)));
+ const track=event=>{
+    if(sent.has(event))return;sent.add(event);
+    for(const url of events[event]||[])fetch(expand(url),{mode:'no-cors',credentials:'omit',keepalive:true,referrerPolicy:'no-referrer'}).catch(()=>{});
+ };
+ async function vast(url,signal){
+    const tags=Object.create(null);
+    for(let i=0;i<4;i++){
+        const res=await fetch(expand(url),{signal,credentials:'omit',referrerPolicy:'no-referrer'});
+        if(!res.ok)break;
+        const body=await res.text();if(body.length>1048576||/<!DOCTYPE/i.test(body))break;
+        const xml=new DOMParser().parseFromString(body,'application/xml');
+        const nodes=(name,root=xml)=>Array.from(root.getElementsByTagNameNS('*',name));
+        const addr=n=>secure(n?.textContent.trim());
+        const ad=nodes('Ad')[0];if(!ad)break;
+        const add=(event,n)=>{const u=addr(n);if(u)(tags[event]??=[]).push(u)};
+        nodes('Impression',ad).forEach(n=>add('impression',n));
+        nodes('ClickTracking',ad).forEach(n=>add('click',n));
+        nodes('Tracking',ad).forEach(n=>add(n.getAttribute('event'),n));
+        const wrapper=addr(nodes('VASTAdTagURI',ad)[0]);if(wrapper){url=wrapper;continue;}
+        const linear=nodes('Linear',ad)[0];if(!linear)break;
+        const file=nodes('MediaFile',linear).find(n=>n.getAttribute('type')==='video/mp4'&&addr(n)&&!n.getAttribute('apiFramework'));
+        if(file)return {url:addr(file),target:addr(nodes('ClickThrough',linear)[0]),tags};
+    }
+    return null;
+ }
+ function hidePause(){clearTimeout(pauseTimer);if(paused)paused.hidden=true}
+ function resume(){content.play().catch(()=>{})}
+ function finish(event){
+    if(!busy)return;
+    if(event)track(event);
+    const again=box.dataset.position!=='post';
+    busy=false;request.abort();clearTimeout(timeout);box.hidden=true;spot.pause();spot.removeAttribute('src');spot.load();
+    if(again&&!content.ended)resume();
+ }
+ function watchdog(){clearTimeout(timeout);timeout=setTimeout(()=>finish(),12000)}
+ function play(data){
+    events=data.tags||{};sent.clear();const target=data.target||cfg.target;
+    link.hidden=!target;if(target)link.href=target;
+    sound.textContent='Unmute';spot.muted=true;spot.src=data.url;
+    skip.disabled=cfg.skip>0;skip.textContent=cfg.skip?'Skip in '+cfg.skip+'s':'Skip ad';
+    const id=roll;spot.play().catch(()=>{if(id===roll&&busy&&spot.error===null)finish()});
+ }
+ async function start(position){
+    if(busy||frame.dataset.gcCasting==='1')return;
+    const id=++roll;busy=true;hidePause();content.pause();box.dataset.position=position;box.hidden=false;
+    link.hidden=true;skip.disabled=true;skip.textContent='Loading…';events={};request=new AbortController();watchdog();
+    let data=null;
+    if(cfg.vast){
+        const cancel=setTimeout(()=>request.abort(),4500);
+        try{data=await vast(cfg.vast,request.signal)}catch{}finally{clearTimeout(cancel)}
+    }
+    if(!busy||id!==roll)return;
+    if(data||cfg.mp4)play(data||{url:cfg.mp4});else finish();
+ }
+ spot.addEventListener('stalled',()=>{if(busy)watchdog()},{once:true});
+ spot.onplaying=()=>{if(busy){track('impression');track('start');watchdog()}};
+ spot.ontimeupdate=()=>{
+    if(!busy||!spot.currentTime||spot.paused)return;watchdog();
+    const left=Math.max(0,Math.ceil(cfg.skip-spot.currentTime));skip.disabled=left>0;skip.textContent=left?'Skip in '+left+'s':'Skip ad';
+    ['firstQuartile','midpoint','thirdQuartile'].forEach((e,i)=>{if(spot.currentTime/spot.duration>=(i+1)/4)track(e)});
+ };
+ spot.onerror=()=>{if(!busy)return;if(cfg.mp4&&spot.src!==new URL(cfg.mp4).href){watchdog();play({url:cfg.mp4})}else finish()};
+ spot.onended=()=>finish('complete');skip.onclick=()=>finish('skip');link.onclick=()=>track('click');
+ sound.onclick=()=>{spot.muted=!spot.muted;sound.textContent=spot.muted?'Unmute':'Mute'};
+ box.addEventListener('click',e=>e.stopPropagation());
+ if(paused){paused.addEventListener('click',e=>e.stopPropagation());paused.querySelector('button').onclick=()=>{hidePause();resume()}}
+ content.addEventListener('play',()=>{hidePause();if(busy)content.pause()});
+ content.addEventListener('playing',()=>{
+    hidePause();last=content.currentTime;
+    if(first){first=false;if(cfg.pre)void start('pre')}
+ });
+ content.addEventListener('timeupdate',()=>{
+    const now=content.currentTime,delta=now-last;last=now;
+    if(busy||content.paused||content.seeking||delta<=0||delta>3)return;
+    elapsed+=delta;
+    if(cfg.mid&&elapsed>=next){next+=cfg.interval*60;void start('mid')}
+ });
+ content.addEventListener('ended',()=>{hidePause();if(cfg.post)void start('post')});
+ content.addEventListener('pause',()=>{
+    hidePause();if(!paused||busy||first)return;
+    pauseTimer=setTimeout(()=>{if(!busy&&content.paused&&!content.ended&&content.readyState>=2&&frame.dataset.gcCasting!=='1')paused.hidden=false},600);
+ });
+})();
+</script>
+<?php endif;?>
 <div id="gc-embed-ui" class="gc-embed-ui" hidden>
     <div class="gc-embed-brand">
         <a class="gc-return" aria-label="Back to title" href="<?=$nativeRoute?gv_link(count($nativeVideos)>1?$nativeTarget:$nativeBack):gv_link(['view'=>'title','type'=>$type,'id'=>$id,'season'=>$season,'episode'=>$episode])?>"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M15 5 8 12l7 7"/></svg></a>
@@ -4407,7 +4862,7 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
     <?php if(!$playerOnly)$playerControls();?><p class="muted small" id="player-status" data-silent="<?=$playerOnly?'1':'0'?>" role="status" aria-live="polite">Selecting English-first compatible source…</p>
     </section>
     <div class="standalone-source-data" hidden aria-hidden="true"><?php if($playerOnly)$playerControls();?>
-        <?php foreach($streams as $source):?><button type="button" class="btn secondary play-source" data-captions="<?=gv_e(json_encode($source['captions']??null,JSON_INVALID_UTF8_SUBSTITUTE))?>" data-hdr="<?=preg_match('/\bHDR(?:10)?\b/i',($source['label']??'').' '.($source['detail']??''))?1:0?>" data-url="<?=gv_e($source['url'])?>" data-playback-url="<?=gv_e($source['playbackUrl']??$source['url'])?>" data-external-url="<?=gv_e($source['externalUrl']??'')?>" data-download-url="<?=gv_e($source['downloadUrl']??'')?>" data-external-error="<?=gv_e($source['externalError']??'')?>" data-direct-allowed="<?=!empty($source['directAllowed'])?'1':'0'?>" data-mime="<?=gv_e($source['mime']??'')?>" data-language="<?=gv_e($source['language']??'Unknown')?>" data-provider-id="<?=(int)($source['providerId']??0)?>" data-match-status="<?=gv_e($source['matchStatus']??'native')?>" data-provider-name="<?=gv_e(gv_text(preg_replace('~https?://\S+~i','[URL hidden]',(string)($source['provider']??''))??'',80))?>" data-source-fingerprint="<?=gv_e(substr(hash('sha256',(string)$source['url']),0,12))?>" aria-pressed="false">Play</button><?php endforeach;?>
+        <?php foreach($streams as $source):?><button type="button" class="btn secondary play-source" data-captions="<?=gv_e(json_encode($source['captions']??null,JSON_INVALID_UTF8_SUBSTITUTE))?>" data-hdr="<?=preg_match('/\bHDR(?:10)?\b/i',($source['label']??'').' '.($source['detail']??''))?1:0?>" data-url="<?=gv_e($source['url'])?>" data-playback-url="<?=gv_e($source['playbackUrl']??$source['url'])?>" data-external-url="<?=gv_e($source['externalUrl']??'')?>" data-download-url="<?=gv_e($canDownload?($source['downloadUrl']??''):'')?>" data-external-error="<?=gv_e($source['externalError']??'')?>" data-direct-allowed="<?=!empty($source['directAllowed'])?'1':'0'?>" data-mime="<?=gv_e($source['mime']??'')?>" data-language="<?=gv_e($source['language']??'Unknown')?>" data-provider-id="<?=(int)($source['providerId']??0)?>" data-match-status="<?=gv_e($source['matchStatus']??'native')?>" data-provider-name="<?=gv_e(gv_text(preg_replace('~https?://\S+~i','[URL hidden]',(string)($source['provider']??''))??'',80))?>" data-source-fingerprint="<?=gv_e(substr(hash('sha256',(string)$source['url']),0,12))?>" aria-pressed="false">Play</button><?php endforeach;?>
     </div>
     <?php if(!$playerOnly)$recommendationPanel();?></div>
     <?php elseif(!$error):?>
@@ -4416,8 +4871,56 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
         <?php if(!$playerOnly):$recommendationPanel();?></div><?php endif;?>
     <?php endif;?>
 <?php endif;?>
+<?php if(!$playerOnly&&$view!=='account')gc_banner($ads,'footer');?>
 </main>
 <?php if(!$playerOnly):?><footer class="footer">Copyright © 2026 IPTVNETWORKING GAMECHANGER - OTT. All rights reserved. Metadata: <a href="https://www.themoviedb.org/" target="_blank" rel="noopener noreferrer">TMDB</a>.</footer><?php endif;?>
+<?php if($library!==null):?>
+<script nonce="<?=gv_e($nonce)?>">
+window.gcLibrary=<?=json_encode($library,JSON_HEX_TAG|JSON_HEX_AMP|JSON_INVALID_UTF8_SUBSTITUTE)?>;
+(()=>{
+ const identity=(kind,x)=>kind==='list'?x.type+':'+x.id:x.key;
+ let chain=Promise.resolve();
+ window.gcSave=(kind,entries,watched=null)=>{
+    const prior=window.gcLibrary[kind],key=x=>identity(kind,x);
+    window.gcLibrary[kind]=entries;
+    const item=watched||entries.find(x=>!prior.some(y=>key(y)===key(x)))||prior.find(x=>!entries.some(y=>key(y)===key(x)));
+    if(!item)return;
+    const fresh=entries.find(x=>key(x)===key(item));
+    const body=new URLSearchParams({action:'sync',csrf:'<?=gv_csrf()?>',uid:'<?=(int)$customer['id']?>',kind,item:key(item),body:JSON.stringify(fresh||item)});
+    if(!fresh)body.set('remove','1');
+    if(watched)body.set('watched','1');
+    chain=chain.then(async()=>{
+        const res=await fetch(<?=json_encode(gv_url(['view'=>'account']))?>,{method:'POST',body,keepalive:true});
+        if(!res.ok||res.redirected)throw Error();
+    }).catch(()=>{if(!document.getElementById('gc-sync-error')){
+        const note=document.createElement('div');note.id='gc-sync-error';note.className='alert error';note.textContent='Could not sync your account. Refresh and sign in again.';document.querySelector('main')?.prepend(note);
+    }});
+ };
+})();
+</script>
+<?php endif;?>
+<?php if($view==='watch'&&$showAccount):?>
+<script nonce="<?=gv_e($nonce)?>">
+(()=>{
+ const snapshot=<?=json_encode(['uid'=>(int)($customer['id']??0),'access'=>$policy['access'],'cast'=>$canCast,'download'=>$canDownload,'free'=>!empty($customer['adfree'])])?>;
+ let checking=false;
+ async function verify(){
+    if(checking)return;
+    checking=true;
+    try{
+        const res=await fetch(<?=json_encode(gv_url(['view'=>'account_state']))?>,{cache:'no-store'});
+        if(!res.ok)return;
+        const state=await res.json();
+        if(Object.keys(snapshot).some(k=>state[k]!==snapshot[k])){
+            document.getElementById('video')?.pause();
+            location.reload();
+        }
+    }catch{}finally{checking=false}
+ }
+ setInterval(verify,60000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)verify()});
+})();
+</script>
+<?php endif;?>
 <script nonce="<?=gv_e($nonce)?>">
 (()=>{
     const panel=document.getElementById('gc-episodes');
@@ -4438,9 +4941,9 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
     const base=new URL((frame||hub).dataset.base,location.origin);
     const store='gc-watch-v1:'+base.pathname;
     function read(){
-        try{return JSON.parse(localStorage.getItem(store)||'[]').filter(x=>x&&typeof x.title==='string'&&typeof x.url==='string'&&x.url.startsWith(base.pathname+'?')&&x.seconds>=5&&x.duration>x.seconds).slice(0,60)}catch{return []}
+        try{return (window.gcLibrary?.resume??JSON.parse(localStorage.getItem(store)||'[]')).filter(x=>x&&typeof x.title==='string'&&typeof x.url==='string'&&x.url.startsWith(base.pathname+'?')&&x.seconds>=5&&x.duration>x.seconds).slice(0,60)}catch{return []}
     }
-    function write(entries){try{localStorage.setItem(store,JSON.stringify(entries.slice(0,60)))}catch{}}
+    function write(entries,watched=null){if(window.gcLibrary){window.gcSave("resume",entries.slice(0,60),watched);return;}try{localStorage.setItem(store,JSON.stringify(entries.slice(0,60)))}catch{}}
     if(frame){
         const video=document.getElementById('video'),d=frame.dataset;
         if(d.live==='1')return;
@@ -4457,7 +4960,7 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
             if(!ended&&duration-seconds>Math.min(25,duration*.04)){
                 entries.unshift({key:d.key,title:d.name,url:d.watch,image:d.image,episode:d.episode,addon:d.addon,genres:d.genres,seconds:Math.floor(seconds),duration:Math.round(duration)});
             }
-            write(entries);stamp=Date.now();
+            write(entries,{key:d.key,title:d.name,url:d.watch,image:d.image,episode:d.episode,seconds:Math.floor(seconds),duration:Math.round(duration)});stamp=Date.now();
         }
         frame.addEventListener('gc:cast-progress',event=>{if(event.detail?.ended||Date.now()-stamp>5000)record(event);});
         video.addEventListener('timeupdate',()=>{if(Date.now()-stamp>5000)record()});
@@ -5353,6 +5856,7 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
             offerVideo(new Blob(chunks,{type:init?'video/mp4':'video/mp2t'}),downloadFilename(externalPageTitle(),init?'mp4':'ts'));
         }
         downloadButton.addEventListener('click',async()=>{
+            if(!<?=json_encode($canDownload)?>)return;
             if(downloadJob){downloadJob.abort();return;}
             if(!current||!active||!started){window.alert('Start playback before downloading.');return;}
             const source=new URL(current.dataset.url,location.href);
@@ -5390,9 +5894,11 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
             catch(e){window.alert(e.message);}
         });
         el('vlc').addEventListener('click',()=>{
+            if(!<?=json_encode($canDownload)?>)return;
             try{const url=externalPlaybackUrl();externalInput.value=url;el('m3u').click();externalStatus.textContent='Open '+externalPlaylistFilename(externalPageTitle())+' with VLC to retain the title.';}catch(e){externalStatus.textContent=e.message;}
         });
         el('m3u').addEventListener('click',()=>{
+            if(!<?=json_encode($canDownload)?>)return;
             try{const url=externalPlaybackUrl();externalInput.value=url;
                 const playlistTitle=externalPageTitle(),playlistFilename=externalPlaylistFilename(playlistTitle);
                 const playlist=new Blob(['#EXTM3U\r\n#EXTINF:-1,'+playlistTitle+'\r\n#EXTVLCOPT:meta-title='+playlistTitle+'\r\n'+url+'\r\n'],{type:'audio/x-mpegurl;charset=utf-8'});
@@ -5484,10 +5990,13 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
                 castReady=true;
             }catch{castReady=false;}
         }
+        if(<?=json_encode($canCast)?>){
         window.__onGCastApiAvailable=initCast;
         if(window.cast?.framework&&window.chrome?.cast?.isAvailable)initCast(true);
         else{const castScript=document.createElement('script');castScript.nonce=scriptNonce;castScript.async=true;castScript.src='https://www.gstatic.com/cv/js/sender/v1/cast_sender.js?loadCastFramework=1';document.head.append(castScript);}
+        }
         castButton.addEventListener('click',async()=>{
+            if(!<?=json_encode($canCast)?>)return;
             if(castPending)return;
             if(castActive){
                 try{castContext.endCurrentSession(true);resumeLocalFromCast();}
@@ -5984,8 +6493,8 @@ $gcCinematic=!$playerOnly&&($isHome||($view==='title'&&!empty($details)&&!$error
 
     }
     const storageKey='vod-studio-my-list:'+location.pathname.replace(/\/(?:admin\/)?(?:index\.php)?$/,'/');
-    const read=()=>{try{const items=JSON.parse(localStorage.getItem(storageKey)||'[]');return Array.isArray(items)?items.filter(x=>x&&['movie','tv'].includes(x.type)&&Number.isSafeInteger(x.id)&&x.id>0&&typeof x.title==='string').slice(0,200):[];}catch{return [];}};
-    function save(items){try{localStorage.setItem(storageKey,JSON.stringify(items.slice(0,200)));return true;}catch{return false;}}
+    const read=()=>{try{const items=window.gcLibrary?.list??JSON.parse(localStorage.getItem(storageKey)||'[]');return Array.isArray(items)?items.filter(x=>x&&['movie','tv'].includes(x.type)&&Number.isSafeInteger(x.id)&&x.id>0&&typeof x.title==='string').slice(0,200):[];}catch{return [];}};
+    function save(items){if(window.gcLibrary){window.gcSave('list',items.slice(0,200));return true;}try{localStorage.setItem(storageKey,JSON.stringify(items.slice(0,200)));return true;}catch{return false;}}
     const toggles=[...document.querySelectorAll('.my-list-toggle')];
     for(const button of toggles){
         const entry={id:Number(button.dataset.id),type:button.dataset.type,title:button.dataset.title,year:button.dataset.year,image:button.dataset.image};
