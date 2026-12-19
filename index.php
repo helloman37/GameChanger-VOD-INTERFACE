@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-const GV_VERSION = '1.0.114';
+const GV_VERSION = '1.0.115';
 const GV_ADDON_BATCH_SIZE = 8;
 const GV_STREAM_TIMEOUT = 30;
 const GV_STREAM_BUDGET = 65;
@@ -180,6 +180,11 @@ function gv_db(string $dbPath): PDO {
     @chmod($dbPath,0600);
     $db->exec('PRAGMA busy_timeout=5000');
     $db->exec('PRAGMA foreign_keys=ON');
+    $db->exec("CREATE TABLE IF NOT EXISTS source_cache(
+        scope TEXT NOT NULL,finger TEXT NOT NULL,token TEXT NOT NULL UNIQUE,session TEXT NOT NULL,aid INTEGER REFERENCES addons(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,body TEXT NOT NULL,created INTEGER NOT NULL,expires INTEGER NOT NULL,priority INTEGER NOT NULL,played INTEGER DEFAULT 0,PRIMARY KEY(scope,finger));
+        CREATE INDEX IF NOT EXISTS source_expiry ON source_cache(expires);
+        CREATE TABLE IF NOT EXISTS source_stats(aid INTEGER REFERENCES addons(id) ON DELETE CASCADE,kind TEXT NOT NULL,latency INTEGER DEFAULT 0,wins INTEGER DEFAULT 0,misses INTEGER DEFAULT 0,updated INTEGER NOT NULL,PRIMARY KEY(aid,kind))");
     $db->exec('CREATE TABLE IF NOT EXISTS catalog_diagnostics (ref TEXT PRIMARY KEY, created INTEGER NOT NULL, addon_id INTEGER NOT NULL, catalog TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL, location TEXT NOT NULL)');
     $db->exec("CREATE TABLE IF NOT EXISTS customers (
         id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE COLLATE NOCASE,display TEXT NOT NULL,pass TEXT NOT NULL,
@@ -425,20 +430,27 @@ function gv_http_json(string $url,array $headers=[],int $timeout=8,?int $maxUrlL
 // request. A timeout or HTTP error from one provider never blocks the others.
 function gv_stream_batch(array $requests,int $timeout=GV_STREAM_TIMEOUT,bool $diagnose=false,array $sessions=[],?SplQueue $jobs=null,?callable $stop=null): Generator {
     if(!$requests&&!$jobs)return;
+    $browserJobs=$jobs!==null&&$stop!==null;
+    $parallel=$browserJobs?($GLOBALS['speed']['parallel']??8):GV_ADDON_BATCH_SIZE;
+    if(!empty($GLOBALS['warming']))$parallel=min(4,$parallel);
     $mh=curl_multi_init();$active=[];$running=0;
     try{
         $queue=$jobs??new SplQueue();
         foreach($requests as $index=>$url)$queue->enqueue([$index,$url,$timeout]);
         $deadline=microtime(true)+GV_STREAM_BUDGET;
         while((!$queue->isEmpty()||$active)&&microtime(true)<$deadline&&(!$stop||!$stop())){
-            while(!$queue->isEmpty()&&(!$jobs||count($active)<GV_ADDON_BATCH_SIZE)&&(!$stop||!$stop())){
+            while(!$queue->isEmpty()&&(!$jobs||count($active)<$parallel)&&(!$stop||!$stop())){
                 [$index,$url,$limit]=$queue->dequeue();
                 try{
+                    if($browserJobs){$maxWait=$GLOBALS['speed']['timeout']??GV_STREAM_TIMEOUT;$limit=$limit===GV_STREAM_TIMEOUT?$maxWait:min($limit,$maxWait);}
+                    if(!empty($GLOBALS['warming']))$limit=min($limit,7);
                     [$ch,$state]=gv_http_open($url,[],$limit,null,$sessions[$index]??null);
                     if(curl_multi_add_handle($mh,$ch)!==CURLM_OK){curl_close($ch);throw new GvError('Unable to queue provider request.');}
                     $active[spl_object_id($ch)]=[$index,$ch,$state,$limit];
+                    // Let earlier connections progress while PHP resolves the next host.
+                    if($browserJobs)curl_multi_exec($mh,$running);
                     // Give later providers their own request window.
-                    if($jobs)$deadline=microtime(true)+GV_STREAM_BUDGET;
+                    if($jobs&&!$browserJobs)$deadline=microtime(true)+GV_STREAM_BUDGET;
                 }catch(Throwable $e){yield [$index,null,$e instanceof GvError?$e->getMessage():'Unable to initialize provider request.'];}
             }
             if(!$active)break;
@@ -457,11 +469,12 @@ function gv_stream_batch(array $requests,int $timeout=GV_STREAM_TIMEOUT,bool $di
                     if(is_array($cookies))$cookieCount=count($cookies);
                     unset($cookies);
                 }
+                $elapsed=(int)round(1000*curl_getinfo($ch,CURLINFO_TOTAL_TIME));
                 curl_multi_remove_handle($mh,$ch);curl_close($ch);unset($active[$key]);
-                yield [$index,$data,$error,$cookieCount];
+                yield [$index,$data,$error,$cookieCount,$elapsed];
                 unset($data,$state);
             }
-            if(!$queue->isEmpty()&&count($active)<GV_ADDON_BATCH_SIZE)continue;
+            if(!$queue->isEmpty()&&count($active)<$parallel)continue;
             if(!$active||!$running)break;
             if(curl_multi_select($mh,0.5)===-1)usleep(10000);
         }
@@ -1631,6 +1644,7 @@ function gv_watch_wire_sources(array $sources): array {
     return $out;
 }
 function gv_watch_emit(array $event): void {
+    if(!empty($GLOBALS['warming']))return;
     echo json_encode($event,JSON_THROW_ON_ERROR|JSON_INVALID_UTF8_SUBSTITUTE|JSON_UNESCAPED_SLASHES)."\n";
     // Shared hosts may still buffer at the reverse proxy; the browser can
     // consume the same event stream when that response completes.
@@ -1668,6 +1682,7 @@ function gv_streams(PDO $db,string $key,string $type,string $imdb,int $tmdb,int 
     $out=[];$warnings=[];$seen=[];$candidates=[];$prepared=[];$requests=[];$providers=[];$addonType=$nativeAddon?$nativeType:($type==='tv'?'series':'movie');
     $quality=gv_get($db,'quality','auto');
     $rows=$db->query('SELECT a.*,m.body AS catalog_body,m.updated_at AS catalog_updated FROM addons a LEFT JOIN addon_catalog_info m ON m.addon_id=a.id WHERE a.enabled=1 ORDER BY a.sort_order,a.id')->fetchAll();
+    if($progress&&$fast)$rows=gc_provider_order($db,$rows,$addonType);
     $manifests=[];$metadata=[];$pending=[];$configHints=[];$sessions=[];$manifestCookies=[];$manifestMode=[];$streamSessions=[];$infos=[];
     if($nativeAddon&&!in_array($nativeAddon,array_map('intval',array_column($rows,'id')),true))return [[],[]];
     foreach($rows as $index=>$addon){
@@ -1830,7 +1845,10 @@ function gv_streams(PDO $db,string $key,string $type,string $imdb,int $tmdb,int 
         };
         foreach($pending as $index=>$url)$jobs->enqueue([$index,$url,15]);
         foreach(array_reverse($metadata,true) as $index=>$prefixes){$remaining[$index]=$identities($index,$prefixes);$queueStream($index);}
-        $stop=static function()use(&$settle,$progress):bool{return $progress?connection_aborted()!==0:($settle!==null&&microtime(true)>=$settle);};
+        $warmEnd=microtime(true)+8;
+        $stop=static function()use(&$settle,$progress,$warmEnd):bool{
+            if(!empty($GLOBALS['warming'])&&(!empty($GLOBALS['warmReady'])||microtime(true)>=$warmEnd))return true;
+            return $progress?connection_aborted()!==0:($settle!==null&&microtime(true)>=$settle);};
         foreach(gv_stream_batch([],GV_STREAM_TIMEOUT,$diagnose,$sessions,$jobs,$stop) as $response){
             [$index,$data,$error]=$response;
             if(!isset($kinds[$index])){
@@ -1851,6 +1869,7 @@ function gv_streams(PDO $db,string $key,string $type,string $imdb,int $tmdb,int 
                 foreach(array_slice($local,0,80) as $candidate)$candidates[]=$candidate;
                 if($local)$preferences[$index]=$kind;
             }
+            if($progress&&isset($response[4]))gc_timing($db,(int)$rows[$index]['id'],$addonType,$response[4],$error!==null||(!$local&&empty($remaining[$index])));
             if($progress&&$local){
                 $batch=[];$sent=0;$cookies=gv_media_shared_cookies($sessions[$index]);
                 foreach(array_slice($local,0,80) as $candidate){
@@ -1868,10 +1887,10 @@ function gv_streams(PDO $db,string $key,string $type,string $imdb,int $tmdb,int 
                     $ready['early']=$candidate['matchStatus']!=='unverified'&&str_contains($candidate['language'],'English')&&gv_bot_supported($candidate);
                     $ready['providerId']=(int)$rows[$index]['id'];
                     $prepared[$digest]=$ready;$sent++;
-                    if($ready['early'])$progress([$ready]);else $batch[]=$ready;
+                    if($ready['early']||$sent===1)$progress([$ready]);else $batch[]=$ready;
                     // Emit only a handful of the highest-ranked responses per
                     // provider; the final event includes the remaining list.
-                    if($sent>=4)break;
+                    if($sent>=4||!empty($GLOBALS['warmReady']))break;
                 }
                 if($batch)$progress($batch);
             }
@@ -1882,7 +1901,7 @@ function gv_streams(PDO $db,string $key,string $type,string $imdb,int $tmdb,int 
                 try{
                     gv_public_ip($candidate['host']);
                     gv_media_ticket($candidate['url'],$candidate['mime'],$candidate['proxyHeaders'],gv_media_shared_cookies($sessions[$index]),time()+14400,$key,true,$mediaTitle);
-                    $settle=microtime(true)+3.0;break;
+                    $settle=microtime(true)+0.35;break;
                 }catch(Throwable $e){continue;}
             }
             if(!$local&&!empty($remaining[$index])){$fallbackUsed[$index]=true;$queueStream($index);}
@@ -1964,6 +1983,7 @@ function gv_streams(PDO $db,string $key,string $type,string $imdb,int $tmdb,int 
         if(is_object($share)||is_resource($share))curl_share_close($share);
     }
     if($out)return [$out,$warnings];
+    if(!empty($GLOBALS['warming']))return [[],[]];
     usort($candidates,static fn($a,$b)=>gv_stream_order($a,$b,$quality));
     foreach($candidates as $candidate){
         $digest=hash('sha256',$candidate['url']);if(isset($seen[$digest]))continue;
@@ -2583,6 +2603,114 @@ function gc_banner(array $cfg,string $slot):void {
     if($cfg['target'])echo '</a>';
     echo '</aside>';
 }
+function gc_speed(PDO $db): array {
+    $mode=gv_get($db,'search_mode','balanced');
+    [$parallel,$timeout]=match($mode){
+        'fast'=>[16,10],'deep'=>[8,30],
+        'custom'=>[gv_int(gv_get($db,'search_parallel'),1,16,8),gv_int(gv_get($db,'search_timeout'),5,45,15)],
+        default=>[8,15]
+    };
+    $ttl=gv_int(gv_get($db,'source_minutes','5'),0,60,5)*60;
+    return compact('mode','parallel','timeout','ttl')+['prefetch'=>$ttl&&gv_get($db,'source_prefetch','1')==='1','revision'=>gv_get($db,'source_revision','0')];
+}
+function gc_scope(PDO $db,array $target,array $speed): string {
+    $h=hash_init('sha256');
+    hash_update($h,json_encode([$target,session_id(),$GLOBALS['memberSid']??'',$_SERVER['REMOTE_ADDR']??'',$_SERVER['HTTP_HOST']??'',gv_base(),
+        $GLOBALS['canDownload']??true,$GLOBALS['canCast']??true,gv_get($db,'quality'),gv_get($db,'language'),$speed['revision']],JSON_THROW_ON_ERROR));
+    foreach($db->query('SELECT id,manifest_enc,sort_order FROM addons WHERE enabled=1 ORDER BY id') as $a)hash_update($h,json_encode($a,JSON_THROW_ON_ERROR));
+    return hash_final($h);
+}
+function gc_expiration(string $url,int $ttl): int {
+    $until=time()+$ttl;
+    parse_str((string)parse_url($url,PHP_URL_QUERY),$params);
+    foreach(array_change_key_case($params) as $k=>$v){
+        if(!is_string($v))continue;
+        if(in_array($k,['expires','expiry','exp','expire','e'],true)&&preg_match('/^\d{10}(?:\d{3})?$/D',$v))$until=min($until,(int)substr($v,0,10)-20);
+        if(preg_match('/(?:^|~)exp=(\d{10})(?:~|$)/',$v,$m))$until=min($until,(int)$m[1]-20);
+    }
+    return $until;
+}
+function gc_hits(PDO $db,string $key,string $scope): array {
+    if(!$scope)return [];
+    $out=[];
+    try{
+        $q=$db->prepare('SELECT token,body,played FROM source_cache WHERE scope=? AND expires>? ORDER BY played DESC,priority,created DESC LIMIT 6');
+        $q->execute([$scope,time()]);
+        foreach($q as $row){
+            $s=json_decode(gv_open($row['body'],$key),true);
+            if(!is_array($s)||gc_expiration($s['url'],60)<=time())continue;
+            $s['cached']=true;$s['proven']=!empty($row['played']);$s['feedback']=$row['token'];$out[]=$s;
+        }
+    }catch(Throwable $ignored){}
+    return $out;
+}
+function gc_wire(array $batch): array {
+    global $db,$key,$searchScope,$speed,$searchKind;
+    static $stored=[];
+    $wire=gv_watch_wire_sources($batch);
+    if(empty($searchScope))return $wire;
+    foreach($wire as &$s){
+        if(!in_array($s['matchStatus'],['matched','native'],true)||!$s['providerId'])continue;
+        $finger=$s['sourceFingerprint'];
+        if(isset($stored[$finger])){$s['feedback']=$stored[$finger];continue;}
+        if(count($stored)>=8)continue;
+        try{
+            $until=gc_expiration($s['url'],$speed['ttl']);if($until<=time())continue;
+            $json=json_encode($s,JSON_THROW_ON_ERROR|JSON_UNESCAPED_SLASHES);
+            if(strlen($json)>131072)continue;
+            $token=bin2hex(random_bytes(20));
+            $rank=str_contains($s['language'],'English')?0:($s['language']==='Unknown'?1:2);
+            $q=$db->prepare('INSERT INTO source_cache(scope,finger,token,session,aid,kind,body,created,expires,priority) VALUES(?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(scope,finger) DO UPDATE SET body=excluded.body,expires=excluded.expires,created=excluded.created,priority=excluded.priority');
+            $q->execute([$searchScope,$finger,$token,hash('sha256',session_id()),$s['providerId'],$searchKind,gv_seal($json,$key),time(),$until,$rank]);
+            $q=$db->prepare('SELECT token FROM source_cache WHERE scope=? AND finger=?');$q->execute([$searchScope,$finger]);
+            $s['feedback']=$stored[$finger]=(string)$q->fetchColumn();
+        }catch(Throwable $ignored){}
+    }
+    return $wire;
+}
+function gc_push(array $batch):void {
+    $wire=gc_wire($batch);
+    if(!empty($GLOBALS['warming'])){
+        foreach($wire as $s)if(!empty($s['feedback'])&&str_contains($s['language'],'English'))$GLOBALS['warmReady']=true;
+    }else gv_watch_emit(['event'=>'sources','sources'=>$wire]);
+}
+function gc_signal(PDO $db,string $token,bool $success):void {
+    $db->beginTransaction();
+    try{
+        $q=$db->prepare('SELECT aid,kind,played,scope,finger FROM source_cache WHERE token=? AND session=? AND expires>?');
+        $q->execute([$token,hash('sha256',session_id()),time()]);$row=$q->fetch();$q->closeCursor();
+        if($row){
+            if($success)$db->prepare('UPDATE source_cache SET played=? WHERE token=?')->execute([time(),$token]);
+            else $db->prepare('UPDATE source_cache SET expires=0,played=0 WHERE token=?')->execute([$token]);
+            if(!$success||!$row['played']){
+                $db->prepare('INSERT INTO source_stats(aid,kind,wins,misses,updated) VALUES(?,?,?,?,?)
+                    ON CONFLICT(aid,kind) DO UPDATE SET wins=min(30,wins+excluded.wins),misses=CASE WHEN excluded.wins THEN 0 ELSE min(10,misses+1) END,updated=excluded.updated')
+                    ->execute([$row['aid'],$row['kind'],(int)$success,(int)!$success,time()]);
+            }
+        }
+        $db->commit();
+    }catch(Throwable $e){$db->rollBack();throw $e;}
+}
+function gc_provider_order(PDO $db,array $rows,string $kind): array {
+    $scores=[];
+    try{
+        $q=$db->prepare('SELECT * FROM source_stats WHERE kind=? AND updated>?');$q->execute([$kind,time()-604800]);
+        foreach($q as $r){
+            $scores[$r['aid']]=($r['latency']?:1500)-min(10,$r['wins'])*140+($r['updated']>time()-600?min(5,$r['misses'])*2300:0);
+        }
+        usort($rows,static fn($a,$b)=>($scores[$a['id']]??1500)<=>($scores[$b['id']]??1500));
+    }catch(Throwable $ignored){}
+    return $rows;
+}
+function gc_timing(PDO $db,int $id,string $kind,int $ms,bool $failed):void {
+    try{
+        $db->prepare('INSERT INTO source_stats(aid,kind,latency,misses,updated) VALUES(?,?,?,?,?)
+            ON CONFLICT(aid,kind) DO UPDATE SET latency=CASE WHEN latency=0 THEN excluded.latency ELSE round(.7*latency+.3*excluded.latency) END,
+            misses=CASE WHEN excluded.misses THEN min(10,misses+1) ELSE max(0,misses-1) END,updated=excluded.updated')
+            ->execute([$id,$kind,max(1,$ms),(int)$failed,time()]);
+    }catch(Throwable $ignored){}
+}
 // App startup.
 umask(0077);
 $nonce=base64_encode(random_bytes(18));
@@ -2625,6 +2753,17 @@ try{
     echo '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Setup required</title><h1>VOD Studio</h1><p>'.gv_e($e instanceof GvError?$e->getMessage():'Private database or PHP session could not be initialized. Check server permissions and extensions.').'</p></html>';exit;
 }
 
+$speed=gc_speed($db);
+if($installed&&!defined('GV_ADMIN_ENTRY')&&!defined('GV_STREAM_ENTRY')&&($_SERVER['REQUEST_METHOD']??'')==='POST'&&($_POST['action']??'')==='source_feedback'){
+    try{
+        gv_check_csrf();gv_rate($db,'source-feedback',60,60);
+        $token=gv_scalar($_POST['token']??'',40);
+        if(!preg_match('/^[a-f0-9]{40}$/D',$token))throw new GvError('Invalid source.');
+        gc_signal($db,$token,gc_choice('result',['played','failed'])==='played');
+        http_response_code(204);
+    }catch(Throwable $e){http_response_code(403);}
+    exit;
+}
 $policy=gc_settings($db);
 $memberSid=isset($_SESSION['member'])?hash('sha256',$_SESSION['member']):'';
 $customer=gc_member($db,$memberSid);
@@ -2739,6 +2878,22 @@ if(($_SERVER['REQUEST_METHOD']??'GET')==='POST'){
             unset($_SESSION['gv_auth'],$_SESSION['gv_seen']);session_regenerate_id(true);$_SESSION['gv_csrf']=bin2hex(random_bytes(32));gv_redirect();
         }
         if(!$admin)throw new GvError('Administrator sign-in required.');
+        if($action==='search_settings'&&defined('GV_ADMIN_ENTRY')){
+            $clear=gc_choice('cmd',['save','clear'])==='clear';
+            $db->beginTransaction();
+            try{
+                if(!$clear){
+                    gv_set($db,'search_mode',gc_choice('mode',['balanced','fast','deep','custom']));
+                    gv_set($db,'search_parallel',(string)gv_int($_POST['parallel']??'',1,16,8));
+                    gv_set($db,'search_timeout',(string)gv_int($_POST['timeout']??'',5,45,15));
+                    gv_set($db,'source_minutes',(string)gv_int($_POST['minutes']??'',0,60,5));
+                    gv_set($db,'source_prefetch',isset($_POST['prefetch'])?'1':'0');
+                }
+                gv_set($db,'source_revision',bin2hex(random_bytes(12)));
+                $db->exec('DELETE FROM source_cache');$db->commit();
+            }catch(Throwable $e){$db->rollBack();throw $e;}
+            gv_flash($clear?'Source cache cleared.':'Search settings saved.');gv_redirect(['view'=>'admin']);
+        }
         if(in_array($action,['access_settings','ads_settings','manage_customer'],true)){
             if(!defined('GV_ADMIN_ENTRY'))throw new GvError('Open the admin dashboard.');
             if($action==='manage_customer')gc_customer_write($db,$policy,true);else gc_save_config($db,$policy);
@@ -2907,9 +3062,12 @@ $sourceRequest=$browserWatch&&($_GET['gc_sources']??'')==='1';
 // route remains available for legacy/embedded clients and automatic recovery.
 $fullSearch=$browserWatch&&($_GET['full_search']??'')==='1';
 $asyncMode=$_GET['gc_async']??'';
-$watchShell=$browserWatch&&!$sourceRequest&&!$fullSearch&&$asyncMode!=='0'&&(!$playerOnly||$asyncMode==='1');
+$watchShell=$browserWatch&&!$sourceRequest&&!$fullSearch&&$asyncMode!=='0';
 $preferredAddonId=$sourceRequest?gv_int($_GET['gc_provider']??0,0,2147483647,0):0;
 $fastWatch=$browserWatch&&!$fullSearch;
+$warming=$sourceRequest&&($_GET['gc_warm']??'')==='1';
+if($warming&&(!$speed['prefetch']||!isset($_SESSION['gv_csrf'])||!hash_equals($_SESSION['gv_csrf'],(string)($_SERVER['HTTP_X_GC_WARM']??'')))){http_response_code(403);exit;}
+$searchScope='';$cachedWire=[];$warmReady=false;
 $metadataPending=false;
 if($sourceRequest){
     header('Content-Type: application/x-ndjson; charset=utf-8');
@@ -2948,6 +3106,15 @@ $nativeMetaId=gv_scalar($_GET['meta']??'',512);
 $nativeVideo=gv_scalar($_GET['video']??'',512);
 $nativeRoute=$catalogAddonId>0&&in_array($view,['addon_title','watch'],true);
 $liveChannel=$nativeRoute&&gv_live_type($nativeType);
+$searchKind=$nativeRoute?$nativeType:($type==='tv'?'series':'movie');
+if(($watchShell||$sourceRequest)&&$speed['ttl']&&!$liveChannel&&!$fullSearch){
+    try{
+        $target=$nativeRoute?['addon',$catalogAddonId,$nativeType,$nativeMetaId,$nativeVideo]:[$type,$id,$type==='tv'?$season:0,$type==='tv'?$episode:0];
+        $searchScope=gc_scope($db,$target,$speed);
+        if($sourceRequest&&random_int(1,12)===1)$db->exec('DELETE FROM source_cache WHERE expires<='.time());
+        if($warming&&gc_hits($db,$key,$searchScope)){http_response_code(204);exit;}
+    }catch(Throwable $ignored){$searchScope='';}
+}
 $nativeExtra=is_array($_GET['extra']??null)?$_GET['extra']:[];unset($nativeExtra['skip']);
 $nativeTarget=gv_native_target($catalogAddonId,$nativeType,$nativeMetaId,$catalogKey,$nativeExtra);
 $nativeBack=['view'=>'catalogs','addon'=>$catalogAddonId];$nativeRecommendations=[];$nativeCachedPoster='';
@@ -2998,12 +3165,12 @@ if($nativeRoute){
         }
         if($view==='watch'){
             if(!gv_https()&&!gv_local())throw new GvError('Open this site using HTTPS for playback.');
-            if(!$watchShell)gv_rate($db,'play',12,60);
+            if(!$watchShell)gv_rate($db,$warming?'prefetch':'play',$warming?15:12,60);
             if(!$watchShell&&$nativeVideo!==''&&!isset($nativeVideos[$nativeVideo]))throw new GvError('Video not found in add-on metadata.');
             $playId=$nativeVideo!==''?$nativeVideo:($nativeVideos?(string)array_key_first($nativeVideos):$nativeMetaId);
             $mediaTitle=gv_title($details);$episodeTitle=$nativeVideos[$playId]??'';if($episodeTitle!==''&&$episodeTitle!==$playId&&$episodeTitle!==$mediaTitle)$mediaTitle.=' - '.$episodeTitle;
             if($sourceRequest)gv_watch_emit(gv_watch_metadata($details,$meta,[],true,$catalogAddonId,$nativeType,$nativeMetaId,$playId,$nativeTarget,$nativeBack,$nativeVideos,$type,$id,$season,$episode,$mediaTitle,$episodeTitle));
-            if(!$watchShell)[$streams,$warnings]=gv_streams($db,$key,$type,'',0,1,1,$admin,$catalogAddonId,$nativeType,$playId,$mediaTitle,gv_android_bot(),$fastWatch,$sourceRequest?(static fn($batch)=>gv_watch_emit(['event'=>'sources','sources'=>gv_watch_wire_sources($batch)])):null,$preferredAddonId);
+            if(!$watchShell)[$streams,$warnings]=gv_streams($db,$key,$type,'',0,1,1,$admin,$catalogAddonId,$nativeType,$playId,$mediaTitle,gv_android_bot(),$fastWatch,$sourceRequest?(static fn($batch)=>gc_push($batch)):null,$preferredAddonId);
             elseif($metadataPending&&gv_title($details)===$nativeMetaId){$details['title']='Loading title…';$mediaTitle=gv_title($details);}
             if(!$admin)$warnings=[];
         }
@@ -3093,11 +3260,11 @@ if(!$nativeRoute&&$view!=='admin'&&$view!=='account'&&$view!=='list'&&!in_array(
                 }
             }
             if($view==='watch'){
-                if(!$watchShell)gv_rate($db,'play',12,60);
+                if(!$watchShell)gv_rate($db,$warming?'prefetch':'play',$warming?15:12,60);
                 $imdb='';if(!$watchShell)try{$imdb=gv_imdb($db,$key,$type,$id,$details);}catch(GvError $e){$imdb='';}
                 $mediaTitle=gv_title($details).($type==='tv'?sprintf(' - S%02dE%02d',$season,$episode).(!empty($selectedEpisode['name'])?' - '.$selectedEpisode['name']:''):'');
                 if($sourceRequest)gv_watch_emit(gv_watch_metadata($details,[],$selectedEpisode,false,0,'','','',[],[],[],$type,$id,$season,$episode,$mediaTitle));
-                if(!$watchShell)[$streams,$warnings]=gv_streams($db,$key,$type,$imdb,$id,$season,$episode,$admin,0,'','',$mediaTitle,gv_android_bot(),$fastWatch,$sourceRequest?(static fn($batch)=>gv_watch_emit(['event'=>'sources','sources'=>gv_watch_wire_sources($batch)])):null,$preferredAddonId,gv_content_expected($details,$type,$id,$imdb,$season,$episode,$selectedEpisode));
+                if(!$watchShell)[$streams,$warnings]=gv_streams($db,$key,$type,$imdb,$id,$season,$episode,$admin,0,'','',$mediaTitle,gv_android_bot(),$fastWatch,$sourceRequest?(static fn($batch)=>gc_push($batch)):null,$preferredAddonId,gv_content_expected($details,$type,$id,$imdb,$season,$episode,$selectedEpisode));
                 if(!$admin)$warnings=[];
             }
         }
@@ -3105,8 +3272,10 @@ if(!$nativeRoute&&$view!=='admin'&&$view!=='account'&&$view!=='list'&&!in_array(
 }
 if($sourceRequest){
     if(!$nativeRoute&&$type==='movie'&&!$streams&&$error==='')$error='No source with matching movie title and release year was confirmed. Retry playback to search again.';
-    gv_watch_emit(['event'=>'complete','sources'=>gv_watch_wire_sources($streams),'error'=>$error]);exit;
+    if($warming){http_response_code(204);exit;}
+    gv_watch_emit(['event'=>'complete','sources'=>gc_wire($streams),'error'=>$error]);exit;
 }
+if($watchShell&&!$error&&!$metadataPending&&$searchScope&&(!$nativeRoute||$nativeVideo===''||isset($nativeVideos[$nativeVideo])))$cachedWire=gc_hits($db,$key,$searchScope);
 // Recommendations are only fetched for the ordinary Watch page; standalone playback stays lean.
 if($view==='watch'&&!$playerOnly&&$details&&!empty($details['id'])&&empty($details['adult'])){
     $collectRecommendations=static function(array $response) use($id,$type):array{
@@ -4212,7 +4381,7 @@ if(is_array($flash)):?><div class="alert <?=$flash['error']?'error':'ok'?>" role
     <?php if(!gv_https()&&!gv_local()):?><p class="warning">Sign in using HTTPS.</p><?php endif;?>
     <form method="post"><input type="hidden" name="csrf" value="<?=gv_csrf()?>"><input type="hidden" name="action" value="login"><label class="field">Password<input type="password" name="password" autocomplete="current-password" required></label><div class="form-actions"><button class="btn">Sign in</button></div></form></div>
     <?php else:?>
-<div class="gc-admin-shell"><aside class="gc-admin-side" aria-label="Admin sections"><div class="gc-admin-kicker">CONTROL CENTER</div><a href="#admin-overview">Overview</a><a href="#admin-settings">Catalog &amp; playback</a><a href="#admin-addons">Add-ons</a><a href="#gc-access">Access</a><a href="#gc-customers">Customers</a><a href="#gc-ads">Advertising</a><a href="#admin-export">M3U export</a><a href="#admin-diagnostics">Diagnostics</a><a href="#admin-security">Security</a><a href="<?=gv_link()?>">Return to website</a></aside><div class="gc-admin-content">
+<div class="gc-admin-shell"><aside class="gc-admin-side" aria-label="Admin sections"><div class="gc-admin-kicker">CONTROL CENTER</div><a href="#admin-overview">Overview</a><a href="#admin-settings">Catalog &amp; playback</a><a href="#admin-addons">Add-ons</a><a href="#gc-discovery">Sources</a><a href="#gc-access">Access</a><a href="#gc-customers">Customers</a><a href="#gc-ads">Advertising</a><a href="#admin-export">M3U export</a><a href="#admin-diagnostics">Diagnostics</a><a href="#admin-security">Security</a><a href="<?=gv_link()?>">Return to website</a></aside><div class="gc-admin-content">
 <section id="admin-overview" class="gc-admin-section"><div class="admin-heading"><div><div class="gc-label">Administration</div><h1>Dashboard</h1></div><form method="post" class="mini"><input type="hidden" name="csrf" value="<?=gv_csrf()?>"><input type="hidden" name="action" value="logout"><button class="btn secondary" type="submit">Sign out</button></form></div>
 <p class="muted">Manage your standalone VOD website, providers and local library.</p><div class="gc-admin-stats"><div class="card"><span>Cached entries</span><strong><?= (int)$db->query("SELECT COUNT(*) FROM vod_export_index i WHERE i.addon_id=0 OR EXISTS (SELECT 1 FROM addons a WHERE a.id=i.addon_id AND a.enabled=1)")->fetchColumn() ?></strong></div><div class="card"><span>Enabled add-ons</span><strong><?=count(array_filter($allAddons,static fn($a)=>(int)$a['enabled']===1))?></strong></div><div class="card"><span>TMDB credential</span><strong><?=$configured?'Saved':'Not set'?></strong></div></div></section>
 <section id="admin-settings" class="gc-admin-section">        <section class="card">
@@ -4299,7 +4468,20 @@ if(is_array($flash)):?><div class="alert <?=$flash['error']?'error':'ok'?>" role
     })();
     </script>
     <?php endif;?></section>
-</div></section><section class="gc-admin-section" id="gc-access"><div class="card gc-config">
+</div></section><section class="gc-admin-section" id="gc-discovery"><section class="card gc-config">
+<div class="section-title"><h2>Source discovery</h2><span class="muted small"><?=(int)$db->query('SELECT COUNT(*) FROM source_cache WHERE expires>'.time())->fetchColumn()?> cached links</span></div>
+<form method="post"><?php gc_fields('search_settings');?>
+<div class="gc-fields">
+<label class="field">Search mode<select name="mode" id="gc-mode"><?php gc_options(['balanced'=>'Balanced · 8 parallel, 15s','fast'=>'Fast · 16 parallel, 10s','deep'=>'Deep search · 8 parallel, 30s','custom'=>'Custom'],$speed['mode']);?></select></label>
+<label class="field">Cache minutes · 0 turns caching off<input type="number" name="minutes" min="0" max="60" required value="<?=$speed['ttl']/60?>"></label>
+<label class="field">Custom parallel requests<input type="number" name="parallel" min="1" max="16" required value="<?=$speed['parallel']?>"></label>
+<label class="field">Custom timeout in seconds<input type="number" name="timeout" min="5" max="45" required value="<?=$speed['timeout']?>"></label>
+</div>
+<label class="check"><input type="checkbox" name="prefetch" <?=$speed['prefetch']?'checked':''?>>Find sources on title pages and prepare the next episode during playback</label>
+<p class="muted small">Prefetch contacts providers before Play. Shorter timeouts can miss slow providers. Cached links are private to each session.</p>
+<div class="gc-flex"><button class="btn" name="cmd" value="save">Save search settings</button><button class="btn secondary" name="cmd" value="clear" formnovalidate>Clear source cache</button></div>
+</form></section></section>
+<section class="gc-admin-section" id="gc-access"><div class="card gc-config">
 <h2>Access &amp; permissions</h2>
 <form method="post"><?php gc_fields('access_settings');?>
 <div class="gc-fields">
@@ -4872,6 +5054,32 @@ $devices=[];foreach($db->query('SELECT * FROM customer_sessions WHERE seen>'.(ti
     <?php endif;?>
 <?php endif;?>
 <?php if(!$playerOnly&&$view!=='account')gc_banner($ads,'footer');?>
+<?php if($speed['prefetch']&&!$error&&($customer||$policy['access']==='open')&&in_array($view,['title','addon_title','watch'],true)&&!$liveChannel):
+$prepare=null;
+if(!$nativeRoute&&$view==='title'&&($type==='movie'||$selectedEpisode))$prepare=['view'=>'watch','type'=>$type,'id'=>$id,'season'=>$season,'episode'=>$episode];
+elseif(!$nativeRoute&&$view==='watch'&&$type==='tv'&&$selectedEpisode){
+    foreach($episodes as $ep)if((int)($ep['episode_number']??0)===$episode+1){$prepare=['view'=>'watch','type'=>'tv','id'=>$id,'season'=>$season,'episode'=>$episode+1];break;}
+}elseif($nativeRoute&&$nativeVideos){
+    $videos=array_keys($nativeVideos);
+    $pos=$view==='watch'?array_search($playId,$videos,true):-1;
+    if($pos!==false&&isset($videos[$pos+1]))$prepare=array_replace($nativeTarget,['view'=>'watch','video'=>$videos[$pos+1]]);
+}
+if($prepare):?>
+<script nonce="<?=gv_e($nonce)?>">
+(()=>{
+ if(navigator.connection?.saveData||navigator.connection?.effectiveType==='2g')return;
+ let sent=false;
+ function warm(){
+    if(sent||document.hidden)return;
+    sent=true;
+    fetch(<?=json_encode(gv_url($prepare+['gc_sources'=>1,'gc_warm'=>1]),JSON_HEX_TAG)?>,{credentials:'same-origin',cache:'no-store',priority:'low',headers:{'X-GC-Warm':'<?=gv_csrf()?>'}}).catch(()=>{});
+ }
+ const video=document.getElementById('video');
+ if(video)video.addEventListener('timeupdate',()=>{if(!sent&&!video.paused&&video.currentTime>=20&&video.readyState>=3)warm()});
+ else setTimeout(warm,350);
+})();
+</script>
+<?php endif;endif;?>
 </main>
 <?php if(!$playerOnly):?><footer class="footer">Copyright © 2026 IPTVNETWORKING GAMECHANGER - OTT. All rights reserved. Metadata: <a href="https://www.themoviedb.org/" target="_blank" rel="noopener noreferrer">TMDB</a>.</footer><?php endif;?>
 <?php if($library!==null):?>
@@ -5165,7 +5373,15 @@ window.gcLibrary=<?=json_encode($library,JSON_HEX_TAG|JSON_HEX_AMP|JSON_INVALID_
     function rememberedSource(){
         try{const key=sourceMemoryKey(),v=key&&JSON.parse(sessionStorage.getItem(key)||'null');return v&&Date.now()-v.at<1800000?v:null;}catch{return null;}
     }
+    function sourceFeedback(button,result){
+        const token=button?.dataset.feedback;
+        if(!token||button.dataset.outcome===result)return;
+        button.dataset.outcome=result;
+        const body=new URLSearchParams({action:'source_feedback',csrf:'<?=gv_csrf()?>',token,result});
+        fetch(<?=json_encode(gv_url())?>,{method:'POST',body,credentials:'same-origin',keepalive:true}).catch(()=>{});
+    }
     function rememberWorkingProvider(){
+        sourceFeedback(current,'played');
         try{const key=sourceMemoryKey(),fingerprint=current?.dataset.sourceFingerprint;
             if(key&&fingerprint)sessionStorage.setItem(key,JSON.stringify({fingerprint,at:Date.now()}));}catch{}
 
@@ -5188,6 +5404,14 @@ window.gcLibrary=<?=json_encode($library,JSON_HEX_TAG|JSON_HEX_AMP|JSON_INVALID_
         for(const s of Array.isArray(list)?list:[]){
             if(!s||typeof s.url!=='string'||!s.url)continue;
             if(String(lookupFrame?.dataset.key||'').startsWith('movie:')&&s.matchStatus!=='matched')continue;
+            if(sourceKeys.has(s.url)&&sourceKeys.get(s.url).dataset.cached==='1'&&!s.cached){
+                const previous=sourceKeys.get(s.url);
+                if(previous!==current&&!attempted.has(previous)){
+                    buttons.splice(buttons.indexOf(previous),1);previous.remove();sourceKeys.delete(s.url);
+                }else if(previous.dataset.playbackUrl!==s.playbackUrl&&previous.dataset.directAllowed==='0'){
+                    sourceKeys.delete(s.url);
+                }
+            }
             if(sourceKeys.has(s.url)){
                 const old=sourceKeys.get(s.url);
                 if(s.matchStatus==='matched'){old.dataset.matchStatus='matched';if(s.early)old.dataset.early='1';}
@@ -5201,7 +5425,7 @@ window.gcLibrary=<?=json_encode($library,JSON_HEX_TAG|JSON_HEX_AMP|JSON_INVALID_
                 sourceKeys.delete(discard.dataset.url);buttons.splice(buttons.indexOf(discard),1);discard.remove();
             }
             const b=document.createElement('button');b.type='button';b.className='btn secondary play-source';b.textContent='Play';b.setAttribute('aria-pressed','false');
-            Object.assign(b.dataset,{captions:JSON.stringify(s.captions||null),url:s.url,playbackUrl:s.playbackUrl||s.url,externalUrl:s.externalUrl||'',downloadUrl:s.downloadUrl||'',externalError:s.externalError||'',directAllowed:s.directAllowed?'1':'0',mime:s.mime||'',language:s.language||'Unknown',hdr:s.hdr?'1':'0',early:s.early?'1':'0',providerId:String(s.providerId||0),matchStatus:['matched','unverified','native'].includes(s.matchStatus)?s.matchStatus:'unverified',providerName:String(s.providerName||'').slice(0,80),sourceFingerprint:String(s.sourceFingerprint||'').slice(0,12)});
+            Object.assign(b.dataset,{cached:s.cached?'1':'0',feedback:s.feedback||'',proven:s.proven?'1':'0',captions:JSON.stringify(s.captions||null),url:s.url,playbackUrl:s.playbackUrl||s.url,externalUrl:s.externalUrl||'',downloadUrl:s.downloadUrl||'',externalError:s.externalError||'',directAllowed:s.directAllowed?'1':'0',mime:s.mime||'',language:s.language||'Unknown',hdr:s.hdr?'1':'0',early:s.early?'1':'0',providerId:String(s.providerId||0),matchStatus:['matched','unverified','native'].includes(s.matchStatus)?s.matchStatus:'unverified',providerName:String(s.providerName||'').slice(0,80),sourceFingerprint:String(s.sourceFingerprint||'').slice(0,12)});
             b.addEventListener('click',()=>void open(b,rememberPosition(),true));
             document.querySelector('.standalone-source-data')?.append(b);
             buttons.push(b);sourceKeys.set(s.url,b);added.push(b);
@@ -5254,6 +5478,7 @@ window.gcLibrary=<?=json_encode($library,JSON_HEX_TAG|JSON_HEX_AMP|JSON_INVALID_
         void open(button,Number(lookupFrame?.dataset.start)||0,true);return true;
     }
     function preferredSource(list){
+        const proven=list.find(b=>b.dataset.proven==='1');if(proven)return proven;
         const memory=rememberedSource();
         const cached=memory&&list.find(b=>b.dataset.sourceFingerprint===memory.fingerprint);
         if(cached)return cached;
@@ -5266,11 +5491,11 @@ window.gcLibrary=<?=json_encode($library,JSON_HEX_TAG|JSON_HEX_AMP|JSON_INVALID_
         const best=preferredSource(buttons);if(!best)return;
         if(rememberedSource()?.fingerprint===best.dataset.sourceFingerprint){startDiscovered(best);return;}
         const unverified=best.dataset.matchStatus==='unverified';
-        if(isLive||(!unverified&&best.dataset.early==='1')){startDiscovered(best);return;}
+        if(isLive||(!unverified&&(best.dataset.early==='1'||best.dataset.proven==='1'||String(best.dataset.language).includes('English')))){startDiscovered(best);return;}
         const english=String(best.dataset.language).includes('English'),unknown=best.dataset.language==='Unknown';
         const native=best.dataset.matchStatus==='native';
         if((unverified||native)&&!english&&!unknown)return; // retain foreign-only fallbacks until completion
-        const delay=unverified?4000:(english?900:(unknown?(native?3000:1600):2500));
+        const delay=unverified?4000:(unknown?400:1200);
         if(starterTimer!==null){if(delay>=starterWait)return;clearTimeout(starterTimer);}
         starterWait=delay;
         starterTimer=setTimeout(()=>{
@@ -5312,7 +5537,7 @@ window.gcLibrary=<?=json_encode($library,JSON_HEX_TAG|JSON_HEX_AMP|JSON_INVALID_
             clearTimeout(discoveryWatchdog);
             discoveryWatchdog=setTimeout(()=>{expired=true;controller.abort();},delay);
         };
-        armWatchdog(30000);
+        armWatchdog(<?=max(12000,($speed['timeout']+2)*1000)?>);
         if(!current){lookupFrame?.classList.add('gc-source-searching');report('Selecting compatible playback sources…');}
         let complete=false;
         const consume=line=>{
@@ -6213,6 +6438,7 @@ window.gcLibrary=<?=json_encode($library,JSON_HEX_TAG|JSON_HEX_AMP|JSON_INVALID_
             report('Direct playback failed; trying the signed media gateway…');
             void open(button,position,false,engine,false,true);return;
         }
+        if(!started){sourceFeedback(current,'failed');if(current)current.dataset.proven='0';}
         failure=true;clearTimeout(timer);clearTimeout(stallTimer);
         timer=stallTimer=null;
         const next=autoSwitch.checked?nextSource():null;
@@ -6330,7 +6556,7 @@ window.gcLibrary=<?=json_encode($library,JSON_HEX_TAG|JSON_HEX_AMP|JSON_INVALID_
         if(!forcedEngine&&selected==='auto'&&engine==='native'&&!knownDirect(sourceUrl,button.dataset.mime))opaqueHlsFallback=true;
         const language=String(button.dataset.language||'Unknown').slice(0,80);
         report(manualLanguage?'Loading selected language: '+language+'…':'Opening video…');
-        const startupTimeout=directRoute?20000:(url.origin===location.origin?95000:(embedUI?25000:35000));
+        const startupTimeout=button.dataset.cached==='1'?6000:directRoute?20000:(url.origin===location.origin?95000:(embedUI?25000:35000));
         const startupDeadline=performance.now()+startupTimeout;
         const checkStartup=()=>{
             if(id!==run||started||failure)return;
@@ -6341,7 +6567,7 @@ window.gcLibrary=<?=json_encode($library,JSON_HEX_TAG|JSON_HEX_AMP|JSON_INVALID_
             }
             timer=setTimeout(checkStartup,Math.max(1,remaining));
         };
-        timer=setTimeout(checkStartup,lookupURL?Math.min(startupTimeout,22000):startupTimeout);
+        timer=setTimeout(checkStartup,lookupURL?Math.min(startupTimeout,6500):startupTimeout);
         try{
             if(engine==='native'){connectNative(active,id);return;}
             if(engine==='hls'){
@@ -6439,7 +6665,11 @@ window.gcLibrary=<?=json_encode($library,JSON_HEX_TAG|JSON_HEX_AMP|JSON_INVALID_
     // PHP supplies sources ranked by language, then reported size.
     const defaultSource=preferredSource(buttons);
     if(defaultSource)void open(defaultSource,Number(video.parentNode?.dataset?.start)||0,true);
-    else if(lookupURL)void discover();
+    else if(lookupURL){
+        const recent=<?=json_encode($cachedWire,JSON_HEX_TAG|JSON_HEX_AMP|JSON_INVALID_UTF8_SUBSTITUTE)?>;
+        void discover();
+        if(recent.length){addSources(recent);scheduleStart();}
+    }
 })();
 </script>
 <script nonce="<?=gv_e($nonce)?>">
